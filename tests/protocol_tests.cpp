@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "session.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -97,5 +98,17 @@ int main() {
         require(!form_feed.request.has_value(), "form feed is not JSON whitespace");
     }
     require(dbgeng_cli::json_escape("a\n\"b") == R"("a\n\"b")", "JSON escaping must be deterministic");
+    require(dbgeng_cli::type_zero_step_disposition(std::nullopt, true) ==
+                dbgeng_cli::TypeZeroStepDisposition::fall_through,
+            "a Type 0 event without a pending basic step must use the generic event path");
+    require(dbgeng_cli::type_zero_step_disposition(dbgeng_cli::StepKind::out, true) ==
+                dbgeng_cli::TypeZeroStepDisposition::fall_through,
+            "a Type 0 event for a non-basic step must use the generic event path");
+    require(dbgeng_cli::type_zero_step_disposition(dbgeng_cli::StepKind::into, false) ==
+                dbgeng_cli::TypeZeroStepDisposition::wait_for_event,
+            "a pending basic step with non-BREAK status must remain pending");
+    require(dbgeng_cli::type_zero_step_disposition(dbgeng_cli::StepKind::over, true) ==
+                dbgeng_cli::TypeZeroStepDisposition::complete_step,
+            "a pending basic step with BREAK status must complete");
     return 0;
 }

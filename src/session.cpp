@@ -359,6 +359,16 @@ const char* step_kind_name(StepKind kind) {
     return "into";
 }
 
+TypeZeroStepDisposition type_zero_step_disposition(const std::optional<StepKind>& pending_step,
+                                                    bool execution_is_break) {
+    if (!pending_step.has_value() ||
+        (*pending_step != StepKind::into && *pending_step != StepKind::over)) {
+        return TypeZeroStepDisposition::fall_through;
+    }
+    return execution_is_break ? TypeZeroStepDisposition::complete_step
+                              : TypeZeroStepDisposition::wait_for_event;
+}
+
 class DebugSession::Impl final {
 public:
     Impl(EventHandler event_handler, std::uint32_t protected_process_id)
@@ -1106,18 +1116,16 @@ private:
             fail_active_session("GetLastEventInformation failed with " + hresult_text(result));
             return;
         }
-        if (event_type == 0) {
-            if (!pending_step_.has_value() ||
-                (*pending_step_ != StepKind::into && *pending_step_ != StepKind::over)) {
-                return;
-            }
+        if (event_type == 0 && pending_step_.has_value() &&
+            (*pending_step_ == StepKind::into || *pending_step_ == StepKind::over)) {
             ULONG execution_status = 0;
             const HRESULT status_result = engine_.control->GetExecutionStatus(&execution_status);
             if (FAILED(status_result)) {
                 fail_active_session("GetExecutionStatus failed with " + hresult_text(status_result));
                 return;
             }
-            if (execution_status != DEBUG_STATUS_BREAK) {
+            if (type_zero_step_disposition(pending_step_, execution_status == DEBUG_STATUS_BREAK) !=
+                TypeZeroStepDisposition::complete_step) {
                 return;
             }
 
