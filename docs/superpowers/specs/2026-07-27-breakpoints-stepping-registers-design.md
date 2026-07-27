@@ -118,7 +118,7 @@ The session tracks one pending step kind: `into`, `over`, or `out`. It is cleare
 - Step-over uses `DEBUG_STATUS_STEP_OVER`.
 - The stopped event thread is explicitly restored as the current DbgEng thread before execution.
 
-When the next event is the expected single-step completion, the stop is normalized to:
+An expected `DEBUG_EVENT_EXCEPTION` with `EXCEPTION_SINGLE_STEP` is normalized to:
 
 ```json
 {
@@ -126,6 +126,12 @@ When the next event is the expected single-step completion, the stop is normaliz
   "step_kind": "into"
 }
 ```
+
+DbgEng can instead complete a basic step with a successful `WaitForEvent`, `event_type == 0`, and
+`GetExecutionStatus() == DEBUG_STATUS_BREAK`. With a pending `into` or `over` only, that exact combination is
+also normalized to `reason: "step"` and the pending `step_kind`; its breakpoint and exception fields are null,
+and it preserves the most recent stopped process/thread context. A failed status query follows the session-error
+path; a non-BREAK status does not complete or clear the pending step.
 
 If a user breakpoint, system error, process exit, or unrelated exception occurs first, its real reason is preserved and `step_kind` is `null`.
 

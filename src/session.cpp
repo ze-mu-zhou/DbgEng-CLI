@@ -350,6 +350,15 @@ const char* session_kind_name(SessionKind kind) {
     return "none";
 }
 
+const char* step_kind_name(StepKind kind) {
+    switch (kind) {
+    case StepKind::into: return "into";
+    case StepKind::over: return "over";
+    case StepKind::out: return "out";
+    }
+    return "into";
+}
+
 class DebugSession::Impl final {
 public:
     Impl(EventHandler event_handler, std::uint32_t protected_process_id)
@@ -548,6 +557,12 @@ private:
         case SessionCommandType::breakpoint_disable: return breakpoint_set_enabled(command, false);
         case SessionCommandType::breakpoint_remove: return breakpoint_remove(command);
         case SessionCommandType::registers_read: return registers_read(command);
+        case SessionCommandType::step_into:
+            return start_basic_step(command, StepKind::into, DEBUG_STATUS_STEP_INTO, "session.step_into", "step_into");
+        case SessionCommandType::step_over:
+            return start_basic_step(command, StepKind::over, DEBUG_STATUS_STEP_OVER, "session.step_over", "step_over");
+        case SessionCommandType::step_out:
+            return CommandOutcome{failure("unsupported_method", "session.step_out is not available"), std::nullopt};
         }
         return CommandOutcome{failure("internal_error", "unknown session command"), std::nullopt};
     }
@@ -614,6 +629,7 @@ private:
 
     void begin_session(SessionKind kind, std::optional<std::uint32_t> process_id) {
         user_breakpoint_ids_.clear();
+        pending_step_.reset();
         snapshot_ = SessionSnapshot{};
         snapshot_.state = SessionState::initializing;
         snapshot_.kind = kind;
@@ -657,6 +673,25 @@ private:
                                   std::nullopt};
         }
         return CommandOutcome{success("interrupt_requested", snapshot_.session_id), std::nullopt};
+    }
+
+    CommandOutcome start_basic_step(const SessionCommand& command, StepKind kind, ULONG status,
+                                    std::string_view method, std::string action) {
+        if (const auto invalid = validate_stopped_session(command.session_id, method); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        if (const auto invalid = select_stopped_thread(); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        const HRESULT result = engine_.control->SetExecutionStatus(status);
+        if (FAILED(result)) {
+            return CommandOutcome{
+                failure("dbgeng_error", "SetExecutionStatus failed with " + hresult_text(result)), std::nullopt};
+        }
+        pending_step_ = kind;
+        snapshot_.state = SessionState::running;
+        publish_state();
+        return CommandOutcome{success(std::move(action), snapshot_.session_id), std::nullopt};
     }
 
     std::optional<SessionReply> validate_stopped_session(const std::string& session_id,
@@ -986,6 +1021,7 @@ private:
     CommandOutcome reset_session(std::string action, HRESULT cleanup_result) {
         const std::string session_id = snapshot_.session_id.value_or("");
         user_breakpoint_ids_.clear();
+        pending_step_.reset();
         snapshot_ = SessionSnapshot{};
         isolation_options_pending_ = false;
         clear_engine_and_publish();
@@ -1070,6 +1106,46 @@ private:
             fail_active_session("GetLastEventInformation failed with " + hresult_text(result));
             return;
         }
+        if (event_type == 0) {
+            if (!pending_step_.has_value() ||
+                (*pending_step_ != StepKind::into && *pending_step_ != StepKind::over)) {
+                return;
+            }
+            ULONG execution_status = 0;
+            const HRESULT status_result = engine_.control->GetExecutionStatus(&execution_status);
+            if (FAILED(status_result)) {
+                fail_active_session("GetExecutionStatus failed with " + hresult_text(status_result));
+                return;
+            }
+            if (execution_status != DEBUG_STATUS_BREAK) {
+                return;
+            }
+
+            StopDetails stop;
+            if (snapshot_.last_stop.has_value()) {
+                stop.process_id = snapshot_.last_stop->process_id;
+                stop.engine_process_id = snapshot_.last_stop->engine_process_id;
+                stop.engine_thread_id = snapshot_.last_stop->engine_thread_id;
+            } else {
+                stop.process_id = snapshot_.process_id;
+            }
+            stop.reason = "step";
+            stop.step_kind = *pending_step_;
+            pending_step_.reset();
+
+            snapshot_.state = SessionState::stopped;
+            snapshot_.last_stop = stop;
+            clear_interrupt_and_publish_state();
+
+            SessionEvent event;
+            event.name = "session.stopped";
+            event.sequence = ++event_sequence_;
+            event.session_id = snapshot_.session_id.value_or("");
+            event.snapshot = snapshot_;
+            event.stop = std::move(stop);
+            emit(std::move(event));
+            return;
+        }
 
         ULONG system_process_id = 0;
         if (SUCCEEDED(engine_.system_objects->GetCurrentProcessSystemId(&system_process_id))) {
@@ -1089,6 +1165,7 @@ private:
             snapshot_.exit_code = exit_code;
             snapshot_.last_stop.reset();
             user_breakpoint_ids_.clear();
+            pending_step_.reset();
 
             SessionEvent event;
             event.name = "session.exited";
@@ -1129,6 +1206,16 @@ private:
             }
         }
 
+        if (pending_step_.has_value()) {
+            const StepKind completed = *pending_step_;
+            pending_step_.reset();
+            if ((completed == StepKind::into || completed == StepKind::over) &&
+                event_type == DEBUG_EVENT_EXCEPTION && stop.exception_code_value == EXCEPTION_SINGLE_STEP) {
+                stop.reason = "step";
+                stop.step_kind = completed;
+            }
+        }
+
         snapshot_.state = SessionState::stopped;
         snapshot_.last_stop = stop;
         clear_interrupt_and_publish_state();
@@ -1152,6 +1239,7 @@ private:
         snapshot_.state = SessionState::failed;
         isolation_options_pending_ = false;
         user_breakpoint_ids_.clear();
+        pending_step_.reset();
         publish_state();
 
         SessionEvent event;
@@ -1165,6 +1253,7 @@ private:
 
     void cleanup_for_shutdown() {
         user_breakpoint_ids_.clear();
+        pending_step_.reset();
         if (snapshot_.state == SessionState::empty) {
             if (engine_.loaded()) {
                 clear_engine_and_publish();
@@ -1331,6 +1420,7 @@ private:
     Engine engine_;
     SessionSnapshot snapshot_;
     std::set<std::uint32_t> user_breakpoint_ids_;
+    std::optional<StepKind> pending_step_;
     std::uint64_t session_generation_ = 0;
     std::uint64_t event_sequence_ = 0;
     bool isolation_options_pending_ = false;

@@ -848,7 +848,12 @@ CommandOutcome start_basic_step(const SessionCommand& command, StepKind kind, UL
 
 Dispatch step-into with `DEBUG_STATUS_STEP_INTO` and step-over with `DEBUG_STATUS_STEP_OVER`.
 
-After exception details are decoded in `process_last_event`, normalize only an expected single-step exception:
+After exception details are decoded in `process_last_event`, normalize an expected single-step exception. DbgEng may
+instead report a successful `WaitForEvent` with `event_type == 0`; only with a pending `into` or `over` and a
+successful `GetExecutionStatus() == DEBUG_STATUS_BREAK` may that no-target-event result become a `step` stop. It
+uses null breakpoint/exception fields, preserves the prior stopped process/thread context, and clears the pending
+step only after accepting completion. A failed status query fails the active session; any other Type 0 result leaves
+pending state unchanged.
 
 ```cpp
 if (pending_step_.has_value()) {

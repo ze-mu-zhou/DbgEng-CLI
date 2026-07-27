@@ -20,7 +20,8 @@ param(
         'event-fairness',
         'input-validation',
         'breakpoints',
-        'registers'
+        'registers',
+        'step-basic'
     )]
     [string]$Scenario
 )
@@ -152,6 +153,42 @@ function Start-LaunchedStoppedSession {
         Stop-Kernel $kernel
         throw
     }
+}
+
+function Invoke-StepAndWait {
+    param(
+        [System.Diagnostics.Process]$Kernel,
+        [string]$SessionId,
+        [string]$Method,
+        [string]$ExpectedKind,
+        [psobject]$ExpectedStop
+    )
+    $requestId = "step-$ExpectedKind"
+    Send-Request $Kernel @{ id = $requestId; method = $Method; params = @{ session_id = $SessionId } }
+    $acknowledged = $false
+    $stop = $null
+    for ($index = 0; $index -lt 20 -and (-not $acknowledged -or $null -eq $stop); $index++) {
+        $message = Read-Message $Kernel
+        if ($message.id -eq $requestId) {
+            Assert-True $message.ok "$Method failed"
+            Assert-True ($message.result.session.state -eq 'running') "$Method did not publish running state"
+            $acknowledged = $true
+        } elseif ($message.event -eq 'session.stopped') {
+            $stop = $message
+        }
+    }
+    Assert-True ($acknowledged -and $null -ne $stop) "$Method did not complete"
+    Assert-True ($stop.data.stop.reason -eq 'step') "$Method used the wrong stop reason"
+    Assert-True ($stop.data.stop.step_kind -eq $ExpectedKind) "$Method used the wrong step kind"
+    Assert-True ($null -eq $stop.data.stop.breakpoint_id) "$Method exposed a breakpoint"
+    Assert-True ($null -eq $stop.data.stop.exception_code) "$Method exposed an exception code"
+    Assert-True ($null -eq $stop.data.stop.exception_address) "$Method exposed an exception address"
+    Assert-True ($null -eq $stop.data.stop.first_chance) "$Method exposed an exception chance"
+    Assert-True ($null -eq $stop.data.stop.system_error) "$Method exposed a system error"
+    Assert-True ($stop.data.stop.process_id -eq $ExpectedStop.data.stop.process_id) "$Method changed the stopped process"
+    Assert-True ($stop.data.stop.engine_process_id -eq $ExpectedStop.data.stop.engine_process_id) "$Method changed the stopped engine process"
+    Assert-True ($stop.data.stop.engine_thread_id -eq $ExpectedStop.data.stop.engine_thread_id) "$Method changed the stopped thread"
+    return $stop
 }
 
 function Test-LaunchExit {
@@ -778,6 +815,45 @@ function Test-Registers {
     }
 }
 
+function Test-StepBasic {
+    $session = Start-LaunchedStoppedSession
+    $kernel = $session.Kernel
+    $sessionId = $session.SessionId
+    try {
+        $module = [System.IO.Path]::GetFileNameWithoutExtension($TargetPath)
+        Send-Request $kernel @{
+            id = 'step-bp-add'
+            method = 'session.breakpoint.add'
+            params = @{ session_id = $sessionId; expression = "$module!dbgeng_cli_breakpoint_leaf" }
+        }
+        $added = Read-Message $kernel
+        Assert-True $added.ok "step breakpoint add failed"
+
+        Send-Request $kernel @{ id = 'step-continue'; method = 'session.continue'; params = @{ session_id = $sessionId } }
+        $hit = $false
+        for ($index = 0; $index -lt 20 -and -not $hit; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'step-continue') {
+                Assert-True $message.ok "step continue failed"
+            } elseif ($message.event -eq 'session.stopped') {
+                Assert-True ($message.data.stop.reason -eq 'breakpoint') "step setup did not hit the breakpoint"
+                $hitStop = $message
+                $hit = $true
+            }
+        }
+        Assert-True $hit "step setup breakpoint was not hit"
+
+        $intoStop = Invoke-StepAndWait $kernel $sessionId 'session.step_into' 'into' $hitStop
+        $null = Invoke-StepAndWait $kernel $sessionId 'session.step_over' 'over' $intoStop
+
+        Send-Request $kernel @{ id = 'step-terminate'; method = 'session.terminate'; params = @{ session_id = $sessionId } }
+        do { $terminated = Read-Message $kernel } until ($terminated.id -eq 'step-terminate')
+        Assert-True $terminated.ok "step target termination failed"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
 try {
     switch ($Scenario) {
         'launch-exit' { Test-LaunchExit }
@@ -791,6 +867,7 @@ try {
         'input-validation' { Test-InputValidation }
         'breakpoints' { Test-Breakpoints }
         'registers' { Test-Registers }
+        'step-basic' { Test-StepBasic }
     }
 } catch {
     Write-Error "$($_.Exception.Message)`n$($_.ScriptStackTrace)"

@@ -78,7 +78,8 @@ if(BUILD_TESTING)
             event-fairness
             input-validation
             breakpoints
-            registers)
+            registers
+            step-basic)
         add_test(
             NAME session_${session_scenario}
             COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass

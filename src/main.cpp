@@ -75,6 +75,9 @@ std::string stop_json(const dbgeng_cli::StopDetails& stop) {
     json += ",\"first_chance\":";
     json += stop.first_chance.has_value() ? (*stop.first_chance ? "true" : "false") : "null";
     json += ",\"system_error\":" + optional_integer(stop.system_error);
+    json += ",\"step_kind\":" +
+            (stop.step_kind.has_value() ? dbgeng_cli::json_escape(dbgeng_cli::step_kind_name(*stop.step_kind))
+                                        : std::string("null"));
     json += '}';
     return json;
 }
@@ -402,6 +405,10 @@ bool build_session_command(const dbgeng_cli::Request& request, dbgeng_cli::Sessi
     }
     if (request.method == "session.continue") {
         command.type = dbgeng_cli::SessionCommandType::continue_execution;
+    } else if (request.method == "session.step_into") {
+        command.type = dbgeng_cli::SessionCommandType::step_into;
+    } else if (request.method == "session.step_over") {
+        command.type = dbgeng_cli::SessionCommandType::step_over;
     } else if (request.method == "session.interrupt") {
         command.type = dbgeng_cli::SessionCommandType::interrupt;
     } else if (request.method == "session.detach") {
@@ -424,7 +431,8 @@ bool is_session_method(std::string_view method) {
 bool is_known_session_method(std::string_view method) {
     return method == "session.launch" || method == "session.attach" || method == "session.status" ||
            method == "session.continue" || method == "session.interrupt" || method == "session.detach" ||
-           method == "session.terminate" || method == "session.close" || method == "session.breakpoint.add" ||
+           method == "session.terminate" || method == "session.close" || method == "session.step_into" ||
+           method == "session.step_over" || method == "session.breakpoint.add" ||
            method == "session.breakpoint.list" || method == "session.breakpoint.enable" ||
            method == "session.breakpoint.disable" || method == "session.breakpoint.remove" ||
            method == "session.registers.read";

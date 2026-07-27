@@ -24,6 +24,12 @@ enum class SessionKind {
     attach,
 };
 
+enum class StepKind {
+    into,
+    over,
+    out,
+};
+
 struct StopDetails {
     std::string reason;
     std::optional<std::uint32_t> process_id;
@@ -34,6 +40,7 @@ struct StopDetails {
     std::optional<std::uint64_t> exception_address;
     std::optional<bool> first_chance;
     std::optional<std::uint32_t> system_error;
+    std::optional<StepKind> step_kind;
 };
 
 struct SessionSnapshot {
@@ -98,6 +105,9 @@ enum class SessionCommandType {
     breakpoint_disable,
     breakpoint_remove,
     registers_read,
+    step_into,
+    step_over,
+    step_out,
 };
 
 struct SessionCommand {
@@ -113,6 +123,7 @@ struct SessionCommand {
 
 const char* session_state_name(SessionState state);
 const char* session_kind_name(SessionKind kind);
+const char* step_kind_name(StepKind kind);
 
 class DebugSession final {
 public:
