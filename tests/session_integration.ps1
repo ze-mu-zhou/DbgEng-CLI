@@ -21,7 +21,8 @@ param(
         'input-validation',
         'breakpoints',
         'registers',
-        'step-basic'
+        'step-basic',
+        'step-out'
     )]
     [string]$Scenario
 )
@@ -859,6 +860,106 @@ function Test-StepBasic {
     }
 }
 
+function Test-StepOut {
+    $session = Start-LaunchedStoppedSession '0 0'
+    $kernel = $session.Kernel
+    $sessionId = $session.SessionId
+    try {
+        Send-Request $kernel @{ id = 'out-unavailable'; method = 'session.step_out'; params = @{ session_id = $sessionId } }
+        $unavailable = Read-Message $kernel
+        Assert-True (-not $unavailable.ok -and $unavailable.error.code -eq 'step_not_available') "initial step-out was not rejected"
+
+        Send-Request $kernel @{ id = 'out-status'; method = 'session.status'; params = @{} }
+        $status = Read-Message $kernel
+        Assert-True ($status.ok -and $status.result.session.state -eq 'stopped') "failed step-out changed session state"
+
+        $module = [System.IO.Path]::GetFileNameWithoutExtension($TargetPath)
+        $ids = @{}
+        foreach ($name in @('leaf', 'nested')) {
+            Send-Request $kernel @{
+                id = "out-add-$name"
+                method = 'session.breakpoint.add'
+                params = @{ session_id = $sessionId; expression = "$module!dbgeng_cli_breakpoint_$name" }
+            }
+            $added = Read-Message $kernel
+            Assert-True $added.ok "step-out breakpoint add failed for $name"
+            $ids[$name] = [uint32]$added.result.breakpoint.id
+        }
+
+        Send-Request $kernel @{ id = 'out-continue'; method = 'session.continue'; params = @{ session_id = $sessionId } }
+        $leafHit = $false
+        for ($index = 0; $index -lt 20 -and -not $leafHit; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'out-continue') {
+                Assert-True $message.ok "continue to leaf failed"
+            } elseif ($message.event -eq 'session.stopped') {
+                Assert-True ([uint32]$message.data.stop.breakpoint_id -eq $ids.leaf) "leaf breakpoint was not first"
+                $leafHit = $true
+            }
+        }
+        Assert-True $leafHit "leaf breakpoint was not hit"
+
+        Send-Request $kernel @{ id = 'out-interrupted'; method = 'session.step_out'; params = @{ session_id = $sessionId } }
+        $acknowledged = $false
+        $nestedHit = $false
+        $nestedStop = $null
+        for ($index = 0; $index -lt 20 -and (-not $acknowledged -or -not $nestedHit); $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'out-interrupted') {
+                Assert-True $message.ok "interrupted step-out request failed"
+                $acknowledged = $true
+            } elseif ($message.event -eq 'session.stopped') {
+                Assert-True ($message.data.stop.reason -eq 'breakpoint') "nested breakpoint reason was hidden by step-out"
+                Assert-True ($null -eq $message.data.stop.step_kind) "interrupted step-out reported completion"
+                Assert-True ([uint32]$message.data.stop.breakpoint_id -eq $ids.nested) "nested breakpoint did not interrupt step-out"
+                $nestedStop = $message
+                $nestedHit = $true
+            }
+        }
+        Assert-True ($acknowledged -and $nestedHit) "nested breakpoint did not interrupt step-out"
+
+        Send-Request $kernel @{ id = 'out-list'; method = 'session.breakpoint.list'; params = @{ session_id = $sessionId } }
+        $listed = Read-Message $kernel
+        Assert-True ($listed.ok -and @($listed.result.breakpoints).Count -eq 2) "internal step-out breakpoint was exposed"
+
+        Send-Request $kernel @{
+            id = 'out-disable-nested'
+            method = 'session.breakpoint.disable'
+            params = @{ session_id = $sessionId; breakpoint_id = $ids.nested }
+        }
+        $disabled = Read-Message $kernel
+        Assert-True ($disabled.ok -and -not $disabled.result.breakpoint.enabled) "nested breakpoint disable failed"
+
+        $null = Invoke-StepAndWait $kernel $sessionId 'session.step_out' 'out' $nestedStop
+
+        Send-Request $kernel @{ id = 'out-list-after'; method = 'session.breakpoint.list'; params = @{ session_id = $sessionId } }
+        $listedAfter = Read-Message $kernel
+        Assert-True ($listedAfter.ok -and @($listedAfter.result.breakpoints).Count -eq 2) "completed step-out exposed an internal breakpoint"
+
+        Send-Request $kernel @{ id = 'out-finish'; method = 'session.continue'; params = @{ session_id = $sessionId } }
+        $finishAck = $false
+        $exited = $false
+        for ($index = 0; $index -lt 30 -and (-not $finishAck -or -not $exited); $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'out-finish') {
+                Assert-True $message.ok "final continue failed"
+                $finishAck = $true
+            } elseif ($message.event -eq 'session.stopped') {
+                throw "a hidden step-out breakpoint stopped later execution"
+            } elseif ($message.event -eq 'session.exited') {
+                $exited = $true
+            }
+        }
+        Assert-True ($finishAck -and $exited) "step-out target did not exit cleanly"
+
+        Send-Request $kernel @{ id = 'out-close'; method = 'session.close'; params = @{ session_id = $sessionId } }
+        do { $closed = Read-Message $kernel } until ($closed.id -eq 'out-close')
+        Assert-True $closed.ok "step-out session close failed"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
 try {
     switch ($Scenario) {
         'launch-exit' { Test-LaunchExit }
@@ -873,6 +974,7 @@ try {
         'breakpoints' { Test-Breakpoints }
         'registers' { Test-Registers }
         'step-basic' { Test-StepBasic }
+        'step-out' { Test-StepOut }
     }
 } catch {
     Write-Error "$($_.Exception.Message)`n$($_.ScriptStackTrace)"

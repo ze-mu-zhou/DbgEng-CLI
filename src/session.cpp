@@ -562,8 +562,7 @@ private:
             return start_basic_step(command, StepKind::into, DEBUG_STATUS_STEP_INTO, "session.step_into", "step_into");
         case SessionCommandType::step_over:
             return start_basic_step(command, StepKind::over, DEBUG_STATUS_STEP_OVER, "session.step_over", "step_over");
-        case SessionCommandType::step_out:
-            return CommandOutcome{failure("unsupported_method", "session.step_out is not available"), std::nullopt};
+        case SessionCommandType::step_out: return step_out(command);
         }
         return CommandOutcome{failure("internal_error", "unknown session command"), std::nullopt};
     }
@@ -693,6 +692,77 @@ private:
         snapshot_.state = SessionState::running;
         publish_state();
         return CommandOutcome{success(std::move(action), snapshot_.session_id), std::nullopt};
+    }
+
+    CommandOutcome step_out(const SessionCommand& command) {
+        if (const auto invalid = validate_stopped_session(command.session_id, "session.step_out"); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        if (const auto invalid = select_stopped_thread(); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+
+        ULONG64 return_offset = DEBUG_INVALID_OFFSET;
+        HRESULT result = engine_.control->GetReturnOffset(&return_offset);
+        if (FAILED(result) || return_offset == 0 || return_offset == DEBUG_INVALID_OFFSET) {
+            return CommandOutcome{
+                failure("step_not_available", "the current frame has no usable return offset"), std::nullopt};
+        }
+
+        IDebugBreakpoint2* breakpoint = nullptr;
+        result = engine_.control->AddBreakpoint2(DEBUG_BREAKPOINT_CODE, DEBUG_ANY_ID, &breakpoint);
+        if (FAILED(result) || breakpoint == nullptr) {
+            if (breakpoint != nullptr) {
+                const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+                breakpoint = nullptr;
+                if (FAILED(cleanup_result)) {
+                    fail_active_session("failed to remove the internal step-out breakpoint after AddBreakpoint2: " +
+                                        hresult_text(cleanup_result));
+                }
+            }
+            return CommandOutcome{
+                failure("dbgeng_error", "AddBreakpoint2 failed with " + hresult_text(result)), std::nullopt};
+        }
+
+        ULONG breakpoint_id = DEBUG_ANY_ID;
+        result = breakpoint->SetOffset(return_offset);
+        if (SUCCEEDED(result)) {
+            result = breakpoint->AddFlags(
+                DEBUG_BREAKPOINT_ADDER_ONLY | DEBUG_BREAKPOINT_ONE_SHOT | DEBUG_BREAKPOINT_ENABLED);
+        }
+        if (SUCCEEDED(result)) {
+            result = breakpoint->GetId(&breakpoint_id);
+        }
+        if (FAILED(result)) {
+            const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+            breakpoint = nullptr;
+            if (FAILED(cleanup_result)) {
+                fail_active_session("failed to remove the internal step-out breakpoint after setup failure: " +
+                                    hresult_text(cleanup_result));
+            }
+            return CommandOutcome{
+                failure("dbgeng_error", "step-out breakpoint setup failed with " + hresult_text(result)),
+                std::nullopt};
+        }
+
+        result = engine_.control->SetExecutionStatus(DEBUG_STATUS_GO);
+        if (FAILED(result)) {
+            const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+            breakpoint = nullptr;
+            if (FAILED(cleanup_result)) {
+                fail_active_session("failed to remove the internal step-out breakpoint after SetExecutionStatus: " +
+                                    hresult_text(cleanup_result));
+            }
+            return CommandOutcome{
+                failure("dbgeng_error", "SetExecutionStatus failed with " + hresult_text(result)), std::nullopt};
+        }
+
+        release_interface(breakpoint);
+        step_out_breakpoint_id_ = breakpoint_id;
+        pending_step_ = StepKind::out;
+        snapshot_.state = SessionState::running;
+        publish_state();
+        return CommandOutcome{success("step_out", snapshot_.session_id), std::nullopt};
     }
 
     std::optional<SessionReply> validate_stopped_session(const std::string& session_id,
@@ -1205,14 +1275,8 @@ private:
             }
         }
 
-        if (pending_step_.has_value()) {
-            const StepKind completed = *pending_step_;
-            pending_step_.reset();
-            if ((completed == StepKind::into || completed == StepKind::over) &&
-                event_type == DEBUG_EVENT_EXCEPTION && stop.exception_code_value == EXCEPTION_SINGLE_STEP) {
-                stop.reason = "step";
-                stop.step_kind = completed;
-            }
+        if (!finish_pending_step(event_type, stop)) {
+            return;
         }
 
         snapshot_.state = SessionState::stopped;
@@ -1226,6 +1290,59 @@ private:
         event.snapshot = snapshot_;
         event.stop = std::move(stop);
         emit(std::move(event));
+    }
+
+    bool finish_pending_step(ULONG event_type, StopDetails& stop) {
+        if (!pending_step_.has_value()) {
+            return true;
+        }
+
+        const StepKind completed = *pending_step_;
+        if (completed != StepKind::out) {
+            pending_step_.reset();
+            if ((completed == StepKind::into || completed == StepKind::over) &&
+                event_type == DEBUG_EVENT_EXCEPTION && stop.exception_code_value == EXCEPTION_SINGLE_STEP) {
+                stop.reason = "step";
+                stop.step_kind = completed;
+            }
+            return true;
+        }
+
+        const bool internal_breakpoint_hit = event_type == DEBUG_EVENT_BREAKPOINT &&
+                                             step_out_breakpoint_id_.has_value() &&
+                                             stop.breakpoint_id == step_out_breakpoint_id_;
+        if (!internal_breakpoint_hit) {
+            IDebugBreakpoint2* breakpoint = nullptr;
+            const HRESULT lookup_result = engine_.control->GetBreakpointById2(*step_out_breakpoint_id_, &breakpoint);
+            if (FAILED(lookup_result) || breakpoint == nullptr) {
+                clear_step_out_tracking();
+                fail_active_session("failed to find the internal step-out breakpoint: " +
+                                    hresult_text(lookup_result));
+                return false;
+            }
+            const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+            breakpoint = nullptr;
+            clear_step_out_tracking();
+            if (FAILED(cleanup_result)) {
+                fail_active_session("failed to remove the internal step-out breakpoint: " +
+                                    hresult_text(cleanup_result));
+                return false;
+            }
+            return true;
+        }
+
+        clear_step_out_tracking();
+        stop.reason = "step";
+        stop.step_kind = StepKind::out;
+        stop.breakpoint_id.reset();
+        return true;
+    }
+
+    void clear_step_out_tracking() {
+        step_out_breakpoint_id_.reset();
+        if (pending_step_ == StepKind::out) {
+            pending_step_.reset();
+        }
     }
 
     void fail_active_session(std::string message) {
@@ -1340,6 +1457,7 @@ private:
             } else {
                 result = engine_.client->EndSession(end_flag);
             }
+            clear_step_out_tracking();
             engine_.reset();
         }
         published_snapshot_ = snapshot_;
@@ -1351,6 +1469,7 @@ private:
         std::lock_guard signal_lock(signal_mutex_);
         signal_control_ = nullptr;
         wait_active_ = false;
+        clear_step_out_tracking();
         engine_.reset();
         published_snapshot_ = snapshot_;
         wait_state_changed_.notify_all();
@@ -1420,6 +1539,7 @@ private:
     SessionSnapshot snapshot_;
     std::set<std::uint32_t> user_breakpoint_ids_;
     std::optional<StepKind> pending_step_;
+    std::optional<std::uint32_t> step_out_breakpoint_id_;
     std::uint64_t session_generation_ = 0;
     std::uint64_t event_sequence_ = 0;
     bool isolation_options_pending_ = false;

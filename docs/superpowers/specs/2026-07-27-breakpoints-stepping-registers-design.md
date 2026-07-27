@@ -143,11 +143,14 @@ Step-out uses an explicit internal breakpoint rather than the DbgEng command int
 2. Obtain the current frame's return offset with `GetReturnOffset`.
 3. Create a code breakpoint at that offset.
 4. Mark it `DEBUG_BREAKPOINT_ADDER_ONLY`, `DEBUG_BREAKPOINT_ONE_SHOT`, and `DEBUG_BREAKPOINT_ENABLED`.
-5. Record its internal ID and set execution status to `DEBUG_STATUS_GO`.
+5. Keep the returned `IDebugBreakpoint2*` local while setup is synchronous, record its ID, and set execution status to `DEBUG_STATUS_GO`.
+6. Once execution is armed, relinquish the still-active local interface reference and persist only the internal breakpoint ID.
 
 If no valid return offset exists, return `step_not_available` and leave the session stopped.
 
-The internal breakpoint is removed or confirmed already removed on every subsequent stop. If it is the event that stopped execution, the event is normalized to `reason: "step"`, `step_kind: "out"`, and a null public `breakpoint_id`. If another event stops execution first, that real event is preserved and the internal breakpoint is removed.
+Microsoft documents that breakpoint lifetime is not controlled by `IUnknown`, and that a breakpoint object must not be used after [`RemoveBreakpoint2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dbgeng/nf-dbgeng-idebugcontrol4-removebreakpoint2). Microsoft also documents that [`DEBUG_BREAKPOINT_ONE_SHOT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/controlling-breakpoint-flags-and-parameters) removes itself on its first trigger. Therefore setup rollback calls `RemoveBreakpoint2` through the still-valid local pointer and immediately discards it without `Release`; successful setup retains only the ID.
+
+On every subsequent stop, the stored ID determines whether the internal breakpoint completed the step. If it is the event that stopped execution, the one-shot breakpoint is already removed, so the implementation only clears tracking and normalizes the event to `reason: "step"`, `step_kind: "out"`, and a null public `breakpoint_id`. It never queries, removes, releases, or otherwise dereferences the old pointer. If another event stops execution first, that real event is preserved; the same client reacquires the active breakpoint by internal ID, calls `RemoveBreakpoint2`, immediately discards that pointer, and clears tracking.
 
 If an internal-breakpoint cleanup error makes its state uncertain, the active session is failed and cleaned up rather than allowing a hidden breakpoint to leak into later execution.
 
@@ -204,9 +207,9 @@ No command changes the published state until all synchronous setup required to s
 ## Cleanup guarantees
 
 - User breakpoint ownership, pending-step state, and internal breakpoint IDs are scoped to one session generation.
-- Close, detach, terminate, process exit, engine failure, and worker shutdown clear all tracking state.
+- Close, detach, terminate, process exit, engine failure, and worker shutdown clear all tracking state without touching a breakpoint object the engine may already have deleted.
 - Internal step-out state is cleaned before a later continue or step can be accepted.
-- New COM interfaces are released before the DbgEng module is unloaded.
+- Non-breakpoint COM interface references owned by the engine wrapper are released before the DbgEng module is unloaded; breakpoint pointers follow the separate removal contract above.
 - Attached-target cleanup continues to detach; launched-target cleanup continues to terminate.
 
 ## Verification

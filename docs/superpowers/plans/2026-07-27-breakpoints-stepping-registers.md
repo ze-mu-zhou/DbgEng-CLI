@@ -902,7 +902,9 @@ git commit -m "feat: add step into and step over"
 
 **Interfaces:**
 - Consumes: Task 1 private breakpoint API access, Task 2 thread selection, Task 3 `StepKind::out` and pending-step event handling.
-- Produces: `session.step_out`, a private tracked `IDebugBreakpoint2`, cleanup on unrelated stops, and normal `step_kind: out` completion.
+- Produces: `session.step_out`, a private internal breakpoint ID, cleanup on unrelated stops, and normal `step_kind: out` completion.
+
+Microsoft's [`RemoveBreakpoint2` contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dbgeng/nf-dbgeng-idebugcontrol4-removebreakpoint2) says breakpoint lifetime is not controlled by `IUnknown` and the object must not be used after removal. The [`DEBUG_BREAKPOINT_ONE_SHOT` contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/controlling-breakpoint-flags-and-parameters) says the breakpoint removes itself on first trigger. Task 4 must therefore persist only the internal ID: never `Release` or dereference a pointer after `RemoveBreakpoint2`, and never touch an old pointer after a one-shot completion event.
 
 - [ ] **Step 1: Write the failing interrupted-and-normal step-out scenario**
 
@@ -914,6 +916,14 @@ function Test-StepOut {
     $kernel = $session.Kernel
     $sessionId = $session.SessionId
     try {
+        Send-Request $kernel @{ id = 'out-unavailable'; method = 'session.step_out'; params = @{ session_id = $sessionId } }
+        $unavailable = Read-Message $kernel
+        Assert-True (-not $unavailable.ok -and $unavailable.error.code -eq 'step_not_available') "initial step-out was not rejected"
+
+        Send-Request $kernel @{ id = 'out-status'; method = 'session.status'; params = @{} }
+        $status = Read-Message $kernel
+        Assert-True ($status.ok -and $status.result.session.state -eq 'stopped') "failed step-out changed session state"
+
         $module = [System.IO.Path]::GetFileNameWithoutExtension($TargetPath)
         $ids = @{}
         foreach ($name in @('leaf', 'nested')) {
@@ -943,6 +953,7 @@ function Test-StepOut {
         Send-Request $kernel @{ id = 'out-interrupted'; method = 'session.step_out'; params = @{ session_id = $sessionId } }
         $acknowledged = $false
         $nestedHit = $false
+        $nestedStop = $null
         for ($index = 0; $index -lt 20 -and (-not $acknowledged -or -not $nestedHit); $index++) {
             $message = Read-Message $kernel
             if ($message.id -eq 'out-interrupted') {
@@ -952,6 +963,7 @@ function Test-StepOut {
                 Assert-True ($message.data.stop.reason -eq 'breakpoint') "nested breakpoint reason was hidden by step-out"
                 Assert-True ($null -eq $message.data.stop.step_kind) "interrupted step-out reported completion"
                 Assert-True ([uint32]$message.data.stop.breakpoint_id -eq $ids.nested) "nested breakpoint did not interrupt step-out"
+                $nestedStop = $message
                 $nestedHit = $true
             }
         }
@@ -969,7 +981,7 @@ function Test-StepOut {
         $disabled = Read-Message $kernel
         Assert-True ($disabled.ok -and -not $disabled.result.breakpoint.enabled) "nested breakpoint disable failed"
 
-        $null = Invoke-StepAndWait $kernel $sessionId 'session.step_out' 'out'
+        $null = Invoke-StepAndWait $kernel $sessionId 'session.step_out' 'out' $nestedStop
 
         Send-Request $kernel @{ id = 'out-list-after'; method = 'session.breakpoint.list'; params = @{ session_id = $sessionId } }
         $listedAfter = Read-Message $kernel
@@ -1011,23 +1023,18 @@ ctest --test-dir build-release-x64 -C Release -R session_step-out --output-on-fa
 
 Expected: FAIL because `session.step_out` is not implemented.
 
-- [ ] **Step 3: Add tracked internal breakpoint state**
+- [ ] **Step 3: Add ID-only internal breakpoint state**
 
 Add these members to `DebugSession::Impl`:
 
 ```cpp
-IDebugBreakpoint2* step_out_breakpoint_ = nullptr;
 std::optional<std::uint32_t> step_out_breakpoint_id_;
 ```
 
-Add a release-only helper used immediately before engine reset:
+Add a tracking-only helper used after completion, cancellation, and immediately before engine reset:
 
 ```cpp
-void abandon_step_out_breakpoint() {
-    if (step_out_breakpoint_ != nullptr) {
-        step_out_breakpoint_->Release();
-        step_out_breakpoint_ = nullptr;
-    }
+void clear_step_out_tracking() {
     step_out_breakpoint_id_.reset();
     if (pending_step_ == StepKind::out) {
         pending_step_.reset();
@@ -1035,7 +1042,7 @@ void abandon_step_out_breakpoint() {
 }
 ```
 
-Call it inside `end_engine` and `clear_engine_and_publish` before `engine_.reset()`.
+Call it inside `end_engine` and `clear_engine_and_publish` before `engine_.reset()`. Exit, `EndSession`, reset, and shutdown paths clear tracking only; they do not attempt to query, remove, or release a possibly engine-deleted breakpoint object.
 
 - [ ] **Step 4: Implement step-out setup with full rollback**
 
@@ -1060,6 +1067,14 @@ CommandOutcome step_out(const SessionCommand& command) {
     IDebugBreakpoint2* breakpoint = nullptr;
     result = engine_.control->AddBreakpoint2(DEBUG_BREAKPOINT_CODE, DEBUG_ANY_ID, &breakpoint);
     if (FAILED(result) || breakpoint == nullptr) {
+        if (breakpoint != nullptr) {
+            const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+            breakpoint = nullptr;
+            if (FAILED(cleanup_result)) {
+                fail_active_session("failed to remove the internal step-out breakpoint after AddBreakpoint2: " +
+                                    hresult_text(cleanup_result));
+            }
+        }
         return CommandOutcome{
             failure("dbgeng_error", "AddBreakpoint2 failed with " + hresult_text(result)), std::nullopt};
     }
@@ -1074,23 +1089,31 @@ CommandOutcome step_out(const SessionCommand& command) {
         result = breakpoint->GetId(&breakpoint_id);
     }
     if (FAILED(result)) {
-        engine_.control->RemoveBreakpoint2(breakpoint);
-        breakpoint->Release();
+        const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+        breakpoint = nullptr;
+        if (FAILED(cleanup_result)) {
+            fail_active_session("failed to remove the internal step-out breakpoint after setup failure: " +
+                                hresult_text(cleanup_result));
+        }
         return CommandOutcome{
             failure("dbgeng_error", "step-out breakpoint setup failed with " + hresult_text(result)), std::nullopt};
     }
 
-    step_out_breakpoint_ = breakpoint;
-    step_out_breakpoint_id_ = breakpoint_id;
-    pending_step_ = StepKind::out;
     result = engine_.control->SetExecutionStatus(DEBUG_STATUS_GO);
     if (FAILED(result)) {
-        engine_.control->RemoveBreakpoint2(step_out_breakpoint_);
-        abandon_step_out_breakpoint();
+        const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+        breakpoint = nullptr;
+        if (FAILED(cleanup_result)) {
+            fail_active_session("failed to remove the internal step-out breakpoint after SetExecutionStatus: " +
+                                hresult_text(cleanup_result));
+        }
         return CommandOutcome{
             failure("dbgeng_error", "SetExecutionStatus failed with " + hresult_text(result)), std::nullopt};
     }
 
+    release_interface(breakpoint);
+    step_out_breakpoint_id_ = breakpoint_id;
+    pending_step_ = StepKind::out;
     snapshot_.state = SessionState::running;
     publish_state();
     return CommandOutcome{success("step_out", snapshot_.session_id), std::nullopt};
@@ -1105,25 +1128,35 @@ Replace the basic pending-step event block with a `finish_pending_step(ULONG eve
 const bool completed = event_type == DEBUG_EVENT_BREAKPOINT &&
                        step_out_breakpoint_id_.has_value() &&
                        stop.breakpoint_id == step_out_breakpoint_id_;
-HRESULT cleanup_result = S_OK;
-if (step_out_breakpoint_ != nullptr && !completed) {
-    cleanup_result = engine_.control->RemoveBreakpoint2(step_out_breakpoint_);
+if (completed) {
+    clear_step_out_tracking();
+    stop.reason = "step";
+    stop.step_kind = StepKind::out;
+    stop.breakpoint_id.reset();
+    return true;
 }
-abandon_step_out_breakpoint();
+
+IDebugBreakpoint2* breakpoint = nullptr;
+const HRESULT lookup_result =
+    engine_.control->GetBreakpointById2(*step_out_breakpoint_id_, &breakpoint);
+if (FAILED(lookup_result) || breakpoint == nullptr) {
+    clear_step_out_tracking();
+    fail_active_session("failed to find the internal step-out breakpoint: " +
+                        hresult_text(lookup_result));
+    return false;
+}
+const HRESULT cleanup_result = engine_.control->RemoveBreakpoint2(breakpoint);
+breakpoint = nullptr;
+clear_step_out_tracking();
 if (FAILED(cleanup_result)) {
     fail_active_session("failed to remove the internal step-out breakpoint: " +
                         hresult_text(cleanup_result));
     return false;
 }
-if (completed) {
-    stop.reason = "step";
-    stop.step_kind = StepKind::out;
-    stop.breakpoint_id.reset();
-}
 return true;
 ```
 
-The into/over branch keeps Task 3 behavior. Call the helper before publishing the stopped snapshot; return immediately if it fails the active session.
+The into/over branch keeps Task 3 behavior. Call the helper before publishing the stopped snapshot; return immediately if it fails the active session. The completed one-shot branch only clears the ID and pending state. The unrelated-stop branch reacquires the active breakpoint on the same client by ID, calls `RemoveBreakpoint2`, immediately discards the pointer without `Release`, and fails the active session if lookup or removal leaves cleanup uncertain.
 
 - [ ] **Step 6: Enable the protocol method**
 

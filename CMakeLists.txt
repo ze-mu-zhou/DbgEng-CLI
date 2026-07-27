@@ -89,7 +89,8 @@ if(BUILD_TESTING)
             input-validation
             breakpoints
             registers
-            step-basic)
+            step-basic
+            step-out)
         add_test(
             NAME session_${session_scenario}
             COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass

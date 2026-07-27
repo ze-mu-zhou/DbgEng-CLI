@@ -409,6 +409,8 @@ bool build_session_command(const dbgeng_cli::Request& request, dbgeng_cli::Sessi
         command.type = dbgeng_cli::SessionCommandType::step_into;
     } else if (request.method == "session.step_over") {
         command.type = dbgeng_cli::SessionCommandType::step_over;
+    } else if (request.method == "session.step_out") {
+        command.type = dbgeng_cli::SessionCommandType::step_out;
     } else if (request.method == "session.interrupt") {
         command.type = dbgeng_cli::SessionCommandType::interrupt;
     } else if (request.method == "session.detach") {
@@ -432,7 +434,7 @@ bool is_known_session_method(std::string_view method) {
     return method == "session.launch" || method == "session.attach" || method == "session.status" ||
            method == "session.continue" || method == "session.interrupt" || method == "session.detach" ||
            method == "session.terminate" || method == "session.close" || method == "session.step_into" ||
-           method == "session.step_over" || method == "session.breakpoint.add" ||
+           method == "session.step_over" || method == "session.step_out" || method == "session.breakpoint.add" ||
            method == "session.breakpoint.list" || method == "session.breakpoint.enable" ||
            method == "session.breakpoint.disable" || method == "session.breakpoint.remove" ||
            method == "session.registers.read";
