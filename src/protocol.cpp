@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <stdexcept>
 
@@ -12,14 +13,68 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+bool is_valid_utf8(std::string_view input) {
+    std::size_t position = 0;
+    while (position < input.size()) {
+        const auto lead = static_cast<unsigned char>(input[position]);
+        if (lead <= 0x7F) {
+            ++position;
+            continue;
+        }
+
+        std::size_t length = 0;
+        unsigned char second_minimum = 0x80;
+        unsigned char second_maximum = 0xBF;
+        if (lead >= 0xC2 && lead <= 0xDF) {
+            length = 2;
+        } else if (lead >= 0xE0 && lead <= 0xEF) {
+            length = 3;
+            if (lead == 0xE0) {
+                second_minimum = 0xA0;
+            } else if (lead == 0xED) {
+                second_maximum = 0x9F;
+            }
+        } else if (lead >= 0xF0 && lead <= 0xF4) {
+            length = 4;
+            if (lead == 0xF0) {
+                second_minimum = 0x90;
+            } else if (lead == 0xF4) {
+                second_maximum = 0x8F;
+            }
+        } else {
+            return false;
+        }
+
+        if (input.size() - position < length) {
+            return false;
+        }
+        const auto second = static_cast<unsigned char>(input[position + 1]);
+        if (second < second_minimum || second > second_maximum) {
+            return false;
+        }
+        for (std::size_t offset = 2; offset < length; ++offset) {
+            const auto continuation = static_cast<unsigned char>(input[position + offset]);
+            if (continuation < 0x80 || continuation > 0xBF) {
+                return false;
+            }
+        }
+        position += length;
+    }
+    return true;
+}
+
 class Cursor {
 public:
     explicit Cursor(std::string_view input) : input_(input) {}
 
     Request parse_request() {
+        if (!is_valid_utf8(input_)) {
+            throw ParseError("request must be valid UTF-8");
+        }
         Request request;
         bool has_id = false;
         bool has_method = false;
+        bool has_params = false;
 
         skip_space();
         expect('{');
@@ -54,6 +109,12 @@ public:
                 if (request.method.empty()) {
                     throw ParseError("field method must not be empty");
                 }
+            } else if (key == "params") {
+                if (has_params) {
+                    throw ParseError("duplicate field: params");
+                }
+                has_params = true;
+                request.params = parse_parameters();
             } else {
                 throw ParseError("unknown field: " + key);
             }
@@ -80,7 +141,8 @@ private:
     bool at_end() const { return position_ == input_.size(); }
 
     void skip_space() {
-        while (!at_end() && std::isspace(static_cast<unsigned char>(input_[position_])) != 0) {
+        while (!at_end() && (input_[position_] == ' ' || input_[position_] == '\t' ||
+                             input_[position_] == '\r' || input_[position_] == '\n')) {
             ++position_;
         }
     }
@@ -142,6 +204,94 @@ private:
             }
         }
         throw ParseError("unterminated string");
+    }
+
+    std::vector<std::pair<std::string, JsonValue>> parse_parameters() {
+        std::vector<std::pair<std::string, JsonValue>> parameters;
+        expect('{');
+        skip_space();
+        if (consume('}')) {
+            return parameters;
+        }
+
+        while (true) {
+            const std::string key = parse_string();
+            for (const auto& parameter : parameters) {
+                if (parameter.first == key) {
+                    throw ParseError("duplicate parameter: " + key);
+                }
+            }
+
+            skip_space();
+            expect(':');
+            skip_space();
+            parameters.emplace_back(key, parse_parameter_value());
+            skip_space();
+            if (consume('}')) {
+                return parameters;
+            }
+            expect(',');
+            skip_space();
+        }
+    }
+
+    JsonValue parse_parameter_value() {
+        JsonValue value;
+        if (!at_end() && input_[position_] == '"') {
+            value.type = JsonValue::Type::string;
+            value.string_value = parse_string();
+            return value;
+        }
+        if (consume_literal("null")) {
+            value.type = JsonValue::Type::null;
+            return value;
+        }
+        if (consume_literal("true")) {
+            value.type = JsonValue::Type::boolean;
+            value.boolean_value = true;
+            return value;
+        }
+        if (consume_literal("false")) {
+            value.type = JsonValue::Type::boolean;
+            value.boolean_value = false;
+            return value;
+        }
+
+        value.type = JsonValue::Type::integer;
+        value.integer_value = parse_integer();
+        return value;
+    }
+
+    std::int64_t parse_integer() {
+        const std::size_t start = position_;
+        if (consume('-') && at_end()) {
+            throw ParseError("invalid integer parameter");
+        }
+        if (at_end() || !std::isdigit(static_cast<unsigned char>(input_[position_]))) {
+            throw ParseError("parameter values must be strings, integers, booleans, or null");
+        }
+        if (input_[position_] == '0') {
+            ++position_;
+            if (!at_end() && std::isdigit(static_cast<unsigned char>(input_[position_]))) {
+                throw ParseError("integer parameter must not contain a leading zero");
+            }
+        } else {
+            while (!at_end() && std::isdigit(static_cast<unsigned char>(input_[position_]))) {
+                ++position_;
+            }
+        }
+        if (!at_end() && (input_[position_] == '.' || input_[position_] == 'e' || input_[position_] == 'E')) {
+            throw ParseError("parameter numbers must be integers");
+        }
+
+        std::int64_t value = 0;
+        const char* first = input_.data() + start;
+        const char* last = input_.data() + position_;
+        const auto parsed = std::from_chars(first, last, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != last) {
+            throw ParseError("integer parameter is out of range");
+        }
+        return value;
     }
 
     std::uint32_t parse_hex_quad() {
@@ -213,6 +363,15 @@ ParseResult parse_request(std::string_view line) {
     } catch (const ParseError& error) {
         return ParseResult{std::nullopt, error.what()};
     }
+}
+
+const JsonValue* find_parameter(const Request& request, std::string_view name) {
+    for (const auto& parameter : request.params) {
+        if (parameter.first == name) {
+            return &parameter.second;
+        }
+    }
+    return nullptr;
 }
 
 std::string json_escape(std::string_view value) {

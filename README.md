@@ -8,24 +8,27 @@
 
 DbgEng-CLI is a portable Windows-native debugger backend for AI agents. It exposes Microsoft DbgEng through a strict, persistent stdin/stdout JSONL protocol without requiring the WinDbg GUI or any installation on the target machine.
 
-The project is intentionally small. The first milestone establishes the protocol and proves that a real DbgEng client can be created; process control, breakpoints, registers, and memory APIs will be added on top of this lifecycle.
+The project is intentionally small. Its core is an isolated, single-target debugging session; breakpoints, registers, memory, modules, and symbols are added on top of that lifecycle.
 
 ## Current status
 
 Implemented:
 
 - Native C++ `dbgeng-host.exe`
-- Strict one-request/one-response JSONL framing
+- Strict request/response JSONL framing with asynchronous event lines
 - `probe` request
 - DbgEng runtime discovery
-- `DebugCreate` and `IDebugControl` capability probe
-- CMake and protocol tests
+- Launch and invasive attach
+- Continue, asynchronous interrupt, detach, terminate, status, and close
+- Create-process, breakpoint, exception, system-error, and process-exit events
+- Supervising frontend process with a private DbgEng worker process
+- Dedicated DbgEng worker thread and bounded command/output queues
+- Session IDs that reject stale cross-session commands
+- CMake protocol and real-process integration tests
 
 Not implemented yet:
 
-- Launch or attach
-- Debug-event loop
-- Breakpoints and execution control
+- User-defined breakpoints and stepping
 - Registers, memory, modules, and symbols
 
 ## Portability contract
@@ -92,15 +95,57 @@ Persistent JSONL mode:
 Example response:
 
 ```json
-{"id":"probe","ok":true,"result":{"protocol":"dbgeng-jsonl-v1","platform":"windows","architecture":"x64","dbgeng":{"available":true,"dll_path":"C:\\DbgEng-CLI\\runtime\\x64\\dbgeng.dll","file_version":"10.0.26100.7705","error":null}}}
+{"id":"probe","ok":true,"result":{"protocol":"dbgeng-jsonl-v2","platform":"windows","architecture":"x64","capabilities":["probe","session.launch","session.attach","session.control","session.events"],"dbgeng":{"available":true,"dll_path":"C:\\DbgEng-CLI\\runtime\\x64\\dbgeng.dll","file_version":"10.0.26100.7705","error":null}}}
 ```
 
 ## Protocol
 
-Each input line must be one JSON object containing:
+Each input line must be one UTF-8 JSON object using only JSON-defined whitespace. Top-level fields are `id`, `method`, and optional `params`; unknown and duplicate fields are rejected. Parameter values are strings, integers, booleans, or `null`.
+
+`probe` permits an optional string or `null` request ID. Session methods require a non-null string request ID because responses and asynchronous events can interleave.
+
+Only one session can exist in a host process. `session.launch` and `session.attach` return a unique `session_id`; all control methods require that ID, so delayed commands cannot affect a later target.
+
+`command_line` and `initial_directory` must not contain U+0000 because the underlying Win32 APIs use NUL-terminated strings.
+
+| Method | Parameters | Valid state |
+| --- | --- | --- |
+| `session.launch` | `command_line`, optional `initial_directory` | `empty` |
+| `session.attach` | `pid` | `empty` |
+| `session.status` | none | any |
+| `session.continue` | `session_id` | `stopped` |
+| `session.interrupt` | `session_id` | `running` |
+| `session.detach` | `session_id` | active session |
+| `session.terminate` | `session_id` | active session |
+| `session.close` | `session_id` | any non-empty session |
+
+Launch example:
 
 ```json
-{"id":"request-id","method":"probe"}
+{"id":"launch-1","method":"session.launch","params":{"command_line":"C:\\tools\\target.exe --flag","initial_directory":"C:\\tools"}}
 ```
 
-`id` is optional and must be a JSON string or `null`. Unknown and duplicate fields are rejected. Every non-empty input line produces exactly one JSON response line on stdout.
+The launch response initially reports `initializing`. The first debug event then stops the target. Relevant fields are shown below; actual session and stop objects include all documented nullable fields.
+
+```json
+{"id":"launch-1","ok":true,"result":{"action":"launch","session_id":"session-1234-1","session":{"state":"initializing","kind":"launch","session_id":"session-1234-1","process_id":null,"exit_code":null,"last_stop":null}}}
+{"event":"session.stopped","seq":1,"session_id":"session-1234-1","data":{"session":{"state":"stopped"},"stop":{"reason":"create_process"}}}
+```
+
+Event lines use `event`, `seq`, `session_id`, and `data` instead of a request `id`. Supported events are `session.stopped`, `session.exited`, `session.error`, and `session.closed`. Consumers must distinguish response lines by `id` and event lines by `event`; relative ordering between independently generated responses and events is not guaranteed.
+
+Every accepted non-empty input line produces exactly one response. Event lines are additional output. Input lines are capped at 1 MiB, and command/output queues are bounded to prevent unbounded memory growth.
+
+## Session isolation and cleanup
+
+- Normal JSONL mode starts a private worker process. If the frontend exits or is terminated, the worker observes pipe EOF and still performs session cleanup.
+- The worker probes DbgEng once before starting its session thread and serves that immutable result for later `probe` requests.
+- Inside that process, all session-owned DbgEng interfaces are created, used, and released on one dedicated worker thread. The documented reentrant `SetInterrupt` path is the only cross-thread engine call.
+- The public supervisor PID and private worker PID are both rejected as attach targets.
+- DbgEng waits use finite intervals, and queued commands are interleaved with non-blocking event polls so shutdown cannot depend on interrupt delivery and events cannot be starved by request traffic.
+- Launched targets use `DEBUG_ONLY_THIS_PROCESS`, do not inherit handles through DbgEng, and start without a console window so target output cannot corrupt stdout JSONL.
+- Launched targets retain DbgEng's terminate-on-engine-exit default so an engine failure cannot leave a stopped orphan process.
+- Attached targets receive `DEBUG_PROCESS_DETACH_ON_EXIT` after the first event as a last-resort safeguard, and normal cleanup uses `DetachProcesses` to resume their threads.
+- On stdin EOF or frontend shutdown, a launched target is terminated and an attached target is detached.
+- `session.close` uses the same default: terminate a launched target, detach an attached target, or clear an exited/failed session.
+- `session.detach` and `session.terminate` provide explicit alternatives.

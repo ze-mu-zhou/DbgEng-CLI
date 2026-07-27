@@ -14,6 +14,7 @@ endif()
 add_library(dbgeng_core STATIC
     src/backend.cpp
     src/protocol.cpp
+    src/session.cpp
 )
 
 target_include_directories(dbgeng_core PUBLIC src)
@@ -24,13 +25,16 @@ target_compile_definitions(dbgeng_core PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
 )
-target_link_libraries(dbgeng_core PRIVATE version)
+target_link_libraries(dbgeng_core PRIVATE version ole32)
 
 if(MSVC)
     target_compile_options(dbgeng_core PRIVATE /W4 /permissive- /EHsc)
 endif()
 
-add_executable(dbgeng-host src/main.cpp)
+add_executable(dbgeng-host
+    src/main.cpp
+    src/supervisor.cpp
+)
 target_link_libraries(dbgeng-host PRIVATE dbgeng_core)
 
 if(MSVC)
@@ -40,6 +44,12 @@ endif()
 include(CTest)
 
 if(BUILD_TESTING)
+    add_executable(session_target tests/session_target.cpp)
+
+    if(MSVC)
+        target_compile_options(session_target PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
     add_executable(protocol_tests tests/protocol_tests.cpp)
     target_link_libraries(protocol_tests PRIVATE dbgeng_core)
 
@@ -49,9 +59,35 @@ if(BUILD_TESTING)
 
     add_test(NAME protocol_tests COMMAND protocol_tests)
     add_test(NAME backend_probe COMMAND dbgeng-host --probe)
+    set(dbgeng_test_runtime "$ENV{SystemRoot}\\System32")
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        set(dbgeng_test_runtime "$ENV{SystemRoot}\\SysWOW64")
+    endif()
     set_tests_properties(backend_probe PROPERTIES
-        ENVIRONMENT "DBGENG_CLI_RUNTIME_DIR=$ENV{SystemRoot}\\System32"
+        ENVIRONMENT "DBGENG_CLI_RUNTIME_DIR=${dbgeng_test_runtime}"
     )
+
+    foreach(session_scenario
+            launch-exit
+            interrupt-terminate
+            attach-detach
+            isolation
+            cleanup-isolation
+            probe-isolation
+            host-protection
+            event-fairness
+            input-validation)
+        add_test(
+            NAME session_${session_scenario}
+            COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+                -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/session_integration.ps1
+                -HostPath $<TARGET_FILE:dbgeng-host>
+                -TargetPath $<TARGET_FILE:session_target>
+                -RuntimeDirectory "${dbgeng_test_runtime}"
+                -Scenario ${session_scenario}
+        )
+        set_tests_properties(session_${session_scenario} PROPERTIES TIMEOUT 30)
+    endforeach()
 endif()
 
 install(TARGETS dbgeng-host RUNTIME DESTINATION bin)

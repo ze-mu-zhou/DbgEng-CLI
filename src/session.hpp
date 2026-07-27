@@ -1,0 +1,107 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace dbgeng_cli {
+
+enum class SessionState {
+    empty,
+    initializing,
+    stopped,
+    running,
+    exited,
+    failed,
+};
+
+enum class SessionKind {
+    none,
+    launch,
+    attach,
+};
+
+struct StopDetails {
+    std::string reason;
+    std::optional<std::uint32_t> process_id;
+    std::optional<std::uint32_t> engine_process_id;
+    std::optional<std::uint32_t> engine_thread_id;
+    std::optional<std::uint32_t> breakpoint_id;
+    std::optional<std::uint32_t> exception_code_value;
+    std::optional<std::uint64_t> exception_address;
+    std::optional<bool> first_chance;
+    std::optional<std::uint32_t> system_error;
+};
+
+struct SessionSnapshot {
+    SessionState state = SessionState::empty;
+    SessionKind kind = SessionKind::none;
+    std::optional<std::string> session_id;
+    std::optional<std::uint32_t> process_id;
+    std::optional<std::uint32_t> exit_code;
+    std::optional<StopDetails> last_stop;
+};
+
+struct SessionReply {
+    bool ok = false;
+    std::string code;
+    std::string message;
+    std::string action;
+    std::optional<std::string> affected_session_id;
+    SessionSnapshot snapshot;
+};
+
+struct SessionEvent {
+    std::string name;
+    std::uint64_t sequence = 0;
+    std::string session_id;
+    std::string action;
+    std::string message;
+    SessionSnapshot snapshot;
+    std::optional<StopDetails> stop;
+};
+
+enum class SessionCommandType {
+    launch,
+    attach,
+    status,
+    continue_execution,
+    interrupt,
+    detach,
+    terminate,
+    close,
+};
+
+struct SessionCommand {
+    SessionCommandType type = SessionCommandType::status;
+    std::string session_id;
+    std::string command_line;
+    std::optional<std::string> initial_directory;
+    std::uint32_t process_id = 0;
+};
+
+const char* session_state_name(SessionState state);
+const char* session_kind_name(SessionKind kind);
+
+class DebugSession final {
+public:
+    using ReplyHandler = std::function<void(SessionReply)>;
+    using EventHandler = std::function<void(SessionEvent)>;
+
+    DebugSession(EventHandler event_handler, std::uint32_t protected_process_id);
+    ~DebugSession();
+
+    DebugSession(const DebugSession&) = delete;
+    DebugSession& operator=(const DebugSession&) = delete;
+
+    void submit(SessionCommand command, ReplyHandler reply_handler);
+    void shutdown();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace dbgeng_cli

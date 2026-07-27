@@ -1,7 +1,9 @@
 #include "protocol.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -29,6 +31,24 @@ int main() {
         require(parsed.request->method == "probe", "unicode escape must decode");
     }
     {
+        const auto parsed = dbgeng_cli::parse_request(
+            R"({"id":"launch","method":"session.launch","params":{"command_line":"target.exe","pid":42,"safe":true,"cwd":null}})");
+        require(parsed.request.has_value(), "request parameters must parse");
+        const auto* command_line = dbgeng_cli::find_parameter(*parsed.request, "command_line");
+        const auto* pid = dbgeng_cli::find_parameter(*parsed.request, "pid");
+        const auto* safe = dbgeng_cli::find_parameter(*parsed.request, "safe");
+        const auto* cwd = dbgeng_cli::find_parameter(*parsed.request, "cwd");
+        require(command_line != nullptr && command_line->type == dbgeng_cli::JsonValue::Type::string &&
+                    command_line->string_value == "target.exe",
+                "string parameter must be preserved");
+        require(pid != nullptr && pid->type == dbgeng_cli::JsonValue::Type::integer && pid->integer_value == 42,
+                "integer parameter must be preserved");
+        require(safe != nullptr && safe->type == dbgeng_cli::JsonValue::Type::boolean && safe->boolean_value,
+                "boolean parameter must be preserved");
+        require(cwd != nullptr && cwd->type == dbgeng_cli::JsonValue::Type::null,
+                "null parameter must be preserved");
+    }
+    {
         const auto parsed = dbgeng_cli::parse_request(R"({"id":"x"})");
         require(!parsed.request.has_value(), "missing method must fail");
     }
@@ -38,11 +58,43 @@ int main() {
     }
     {
         const auto parsed = dbgeng_cli::parse_request(R"({"method":"probe","params":{}})");
-        require(!parsed.request.has_value(), "unknown field must fail");
+        require(parsed.request.has_value(), "params field must be accepted");
+    }
+    {
+        const auto parsed = dbgeng_cli::parse_request(R"({"method":"probe","params":{"pid":1,"pid":2}})");
+        require(!parsed.request.has_value(), "duplicate parameter must fail");
+    }
+    {
+        const auto parsed = dbgeng_cli::parse_request(R"({"method":"probe","params":{"pid":1.5}})");
+        require(!parsed.request.has_value(), "non-integer number parameter must fail");
+    }
+    {
+        const auto parsed = dbgeng_cli::parse_request(R"({"method":"probe","extra":true})");
+        require(!parsed.request.has_value(), "unknown top-level field must fail");
     }
     {
         const auto parsed = dbgeng_cli::parse_request(R"({"method":"probe"} trailing)");
         require(!parsed.request.has_value(), "trailing content must fail");
+    }
+    {
+        const std::array<std::string, 5> malformed_utf8{
+            std::string(1, static_cast<char>(0x80)),
+            std::string("\xC0\xAF", 2),
+            std::string("\xE2\x82", 2),
+            std::string("\xED\xA0\x80", 3),
+            std::string("\xF4\x90\x80\x80", 4),
+        };
+        for (const std::string& invalid : malformed_utf8) {
+            const auto parsed = dbgeng_cli::parse_request(
+                std::string("{\"id\":\"") + invalid + "\",\"method\":\"probe\"}");
+            require(!parsed.request.has_value(), "malformed raw UTF-8 must fail");
+        }
+    }
+    {
+        const auto vertical_tab = dbgeng_cli::parse_request(std::string("{\v\"method\":\"probe\"}"));
+        const auto form_feed = dbgeng_cli::parse_request(std::string("{\f\"method\":\"probe\"}"));
+        require(!vertical_tab.request.has_value(), "vertical tab is not JSON whitespace");
+        require(!form_feed.request.has_value(), "form feed is not JSON whitespace");
     }
     require(dbgeng_cli::json_escape("a\n\"b") == R"("a\n\"b")", "JSON escaping must be deterministic");
     return 0;

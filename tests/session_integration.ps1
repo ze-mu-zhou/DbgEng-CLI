@@ -1,0 +1,603 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$HostPath,
+
+    [Parameter(Mandatory = $true)]
+    [string]$TargetPath,
+
+    [Parameter(Mandatory = $true)]
+    [string]$RuntimeDirectory,
+
+    [Parameter(Mandatory = $true)]
+    [ValidateSet(
+        'launch-exit',
+        'interrupt-terminate',
+        'attach-detach',
+        'isolation',
+        'cleanup-isolation',
+        'probe-isolation',
+        'host-protection',
+        'event-fairness',
+        'input-validation'
+    )]
+    [string]$Scenario
+)
+
+$ErrorActionPreference = 'Stop'
+$env:DBGENG_CLI_RUNTIME_DIR = $RuntimeDirectory
+
+function Assert-True {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) {
+        throw $Message
+    }
+}
+
+function Start-Kernel {
+    $start = [System.Diagnostics.ProcessStartInfo]::new($HostPath)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.CreateNoWindow = $true
+    return [System.Diagnostics.Process]::Start($start)
+}
+
+function Send-Request {
+    param([System.Diagnostics.Process]$Kernel, [hashtable]$Request)
+    $Kernel.StandardInput.WriteLine(($Request | ConvertTo-Json -Compress))
+    $Kernel.StandardInput.Flush()
+}
+
+function Read-Message {
+    param([System.Diagnostics.Process]$Kernel, [int]$TimeoutMilliseconds = 10000)
+    $read = $Kernel.StandardOutput.ReadLineAsync()
+    if (-not $read.Wait($TimeoutMilliseconds)) {
+        throw "timed out waiting for dbgeng-host output"
+    }
+    $line = $read.Result
+    if ($null -eq $line) {
+        throw "dbgeng-host stdout closed unexpectedly"
+    }
+    try {
+        return $line | ConvertFrom-Json
+    } catch {
+        throw "dbgeng-host emitted non-JSON output: $line"
+    }
+}
+
+function Stop-Kernel {
+    param([System.Diagnostics.Process]$Kernel)
+    if ($null -eq $Kernel) {
+        return
+    }
+    $Kernel.StandardInput.Close()
+    if (-not $Kernel.WaitForExit(10000)) {
+        $Kernel.Kill()
+        $Kernel.WaitForExit()
+        throw "dbgeng-host did not exit after stdin closed"
+    }
+    $stderr = $Kernel.StandardError.ReadToEnd()
+    if ($Kernel.ExitCode -ne 0) {
+        throw "dbgeng-host exited with code $($Kernel.ExitCode): $stderr"
+    }
+    if ($stderr) {
+        throw "dbgeng-host wrote unexpected stderr output: $stderr"
+    }
+}
+
+function Get-WorkerProcess {
+    param([System.Diagnostics.Process]$Kernel)
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($Kernel.Id)" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($child) {
+            try {
+                $worker = [System.Diagnostics.Process]::GetProcessById([int]$child.ProcessId)
+                $null = $worker.Handle
+                return $worker
+            } catch {
+            }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "dbgeng-host worker process was not created"
+}
+
+function Stop-ProcessObject {
+    param([System.Diagnostics.Process]$Process)
+    if ($null -eq $Process) {
+        return
+    }
+    try {
+        if (-not $Process.HasExited) {
+            $Process.Kill()
+        }
+        $Process.WaitForExit()
+    } catch [System.InvalidOperationException] {
+    } finally {
+        $Process.Dispose()
+    }
+}
+
+function Test-LaunchExit {
+    $kernel = Start-Kernel
+    try {
+        $commandLine = '"' + $TargetPath + '" 10 7 emit-output'
+        Send-Request $kernel @{
+            id = 'launch'
+            method = 'session.launch'
+            params = @{ command_line = $commandLine; initial_directory = (Split-Path -Parent $TargetPath) }
+        }
+        $sessionId = $null
+        $launchSucceeded = $false
+        $exited = $false
+
+        for ($index = 0; $index -lt 20 -and -not $exited; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'launch') {
+                Assert-True $message.ok "session.launch failed"
+                $launchSucceeded = $true
+                $sessionId = $message.result.session_id
+            } elseif ($message.event -eq 'session.stopped') {
+                if (-not $sessionId) { $sessionId = $message.session_id }
+                Send-Request $kernel @{ id = "continue-$index"; method = 'session.continue'; params = @{ session_id = $sessionId } }
+            } elseif ($message.event -eq 'session.exited') {
+                Assert-True ($message.data.session.exit_code -eq 7) "unexpected target exit code"
+                $exited = $true
+            }
+        }
+
+        Assert-True $launchSucceeded "session.launch response was not received"
+        Assert-True $exited "target exit event was not received"
+        Send-Request $kernel @{ id = 'close'; method = 'session.close'; params = @{ session_id = $sessionId } }
+        do {
+            $message = Read-Message $kernel
+        } until ($message.id -eq 'close')
+        Assert-True $message.ok "session.close failed"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
+function Test-InterruptTerminate {
+    $kernel = Start-Kernel
+    try {
+        $commandLine = '"' + $TargetPath + '" 10000 9'
+        Send-Request $kernel @{ id = 'launch'; method = 'session.launch'; params = @{ command_line = $commandLine } }
+        $sessionId = $null
+        $stage = 'launch'
+        $interruptAcknowledged = $false
+        $interruptStopped = $false
+
+        for ($index = 0; $index -lt 20 -and $stage -ne 'done'; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'launch') {
+                Assert-True $message.ok "session.launch failed"
+                $sessionId = $message.result.session_id
+            } elseif ($message.event -eq 'session.stopped' -and $stage -eq 'launch') {
+                $stage = 'continue'
+                Send-Request $kernel @{ id = 'continue'; method = 'session.continue'; params = @{ session_id = $sessionId } }
+            } elseif ($message.id -eq 'continue') {
+                Assert-True $message.ok "session.continue failed"
+                $stage = 'status'
+                Send-Request $kernel @{ id = 'status'; method = 'session.status'; params = @{} }
+            } elseif ($message.id -eq 'status') {
+                Assert-True $message.ok "session.status failed while the target was running"
+                Assert-True ($message.result.session.state -eq 'running') "session.status did not preserve running state"
+                $stage = 'interrupt-pending'
+                Send-Request $kernel @{ id = 'interrupt'; method = 'session.interrupt'; params = @{ session_id = $sessionId } }
+            } elseif ($message.id -eq 'interrupt') {
+                Assert-True $message.ok "session.interrupt failed"
+                $interruptAcknowledged = $true
+                if ($interruptStopped) {
+                    $stage = 'terminate'
+                    Send-Request $kernel @{ id = 'terminate'; method = 'session.terminate'; params = @{ session_id = $sessionId } }
+                }
+            } elseif ($message.event -eq 'session.stopped' -and $stage -eq 'interrupt-pending') {
+                $interruptStopped = $true
+                if ($interruptAcknowledged) {
+                    $stage = 'terminate'
+                    Send-Request $kernel @{ id = 'terminate'; method = 'session.terminate'; params = @{ session_id = $sessionId } }
+                }
+            } elseif ($message.id -eq 'terminate') {
+                Assert-True $message.ok "session.terminate failed"
+                $stage = 'done'
+            } elseif ($message.event -eq 'session.exited') {
+                throw "target exited before the interrupt completed"
+            }
+        }
+        Assert-True ($stage -eq 'done') "interrupt/terminate lifecycle did not complete"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
+function Test-AttachDetach {
+    $targetStart = [System.Diagnostics.ProcessStartInfo]::new($TargetPath, '10000 0')
+    $targetStart.UseShellExecute = $false
+    $targetStart.CreateNoWindow = $true
+    $target = [System.Diagnostics.Process]::Start($targetStart)
+    $kernel = $null
+    try {
+        $kernel = Start-Kernel
+        Send-Request $kernel @{ id = 'attach'; method = 'session.attach'; params = @{ pid = $target.Id } }
+        $sessionId = $null
+        $detached = $false
+
+        for ($index = 0; $index -lt 10 -and -not $detached; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'attach') {
+                Assert-True $message.ok "session.attach failed"
+                $sessionId = $message.result.session_id
+            } elseif ($message.event -eq 'session.stopped') {
+                Send-Request $kernel @{ id = 'detach'; method = 'session.detach'; params = @{ session_id = $sessionId } }
+            } elseif ($message.id -eq 'detach') {
+                Assert-True $message.ok "session.detach failed"
+                $detached = $true
+            }
+        }
+
+        Assert-True $detached "attach/detach lifecycle did not complete"
+        Start-Sleep -Milliseconds 200
+        Assert-True (-not $target.HasExited) "attached target exited after detach"
+    } finally {
+        if (-not $target.HasExited) {
+            $target.Kill()
+            $target.WaitForExit()
+        }
+        Stop-Kernel $kernel
+    }
+}
+
+function Test-SessionIsolation {
+    $kernel = Start-Kernel
+    try {
+        $commandLine = '"' + $TargetPath + '" 10000 0'
+        Send-Request $kernel @{ id = 'launch-1'; method = 'session.launch'; params = @{ command_line = $commandLine } }
+        $firstSessionId = $null
+        $secondSessionId = $null
+        $stage = 'first-launch'
+
+        for ($index = 0; $index -lt 30 -and $stage -ne 'done'; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'launch-1') {
+                Assert-True $message.ok "first session.launch failed"
+                $firstSessionId = $message.result.session_id
+            } elseif ($message.event -eq 'session.stopped' -and $stage -eq 'first-launch') {
+                if (-not $firstSessionId) { $firstSessionId = $message.session_id }
+                $stage = 'first-terminate'
+                Send-Request $kernel @{
+                    id = 'terminate-1'
+                    method = 'session.terminate'
+                    params = @{ session_id = $firstSessionId }
+                }
+            } elseif ($message.id -eq 'terminate-1') {
+                Assert-True $message.ok "first session.terminate failed"
+                $stage = 'second-launch'
+                Send-Request $kernel @{
+                    id = 'launch-2'
+                    method = 'session.launch'
+                    params = @{ command_line = $commandLine }
+                }
+            } elseif ($message.id -eq 'launch-2') {
+                Assert-True $message.ok "second session.launch failed"
+                $secondSessionId = $message.result.session_id
+                Assert-True ($secondSessionId -ne $firstSessionId) "session IDs were reused"
+            } elseif ($message.event -eq 'session.stopped' -and $stage -eq 'second-launch') {
+                if (-not $secondSessionId) { $secondSessionId = $message.session_id }
+                $stage = 'stale-command'
+                Send-Request $kernel @{
+                    id = 'stale-continue'
+                    method = 'session.continue'
+                    params = @{ session_id = $firstSessionId }
+                }
+            } elseif ($message.id -eq 'stale-continue') {
+                Assert-True (-not $message.ok) "stale session command unexpectedly succeeded"
+                Assert-True ($message.error.code -eq 'session_mismatch') "stale command returned the wrong error"
+                $stage = 'second-terminate'
+                Send-Request $kernel @{
+                    id = 'terminate-2'
+                    method = 'session.terminate'
+                    params = @{ session_id = $secondSessionId }
+                }
+            } elseif ($message.id -eq 'terminate-2') {
+                Assert-True $message.ok "second session.terminate failed"
+                $stage = 'done'
+            }
+        }
+        Assert-True ($stage -eq 'done') "session isolation lifecycle did not complete"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
+function Test-CleanupIsolation {
+    $commandLine = '"' + $TargetPath + '" 10000 0'
+
+    $launchKernel = $null
+    $launchedProcessId = $null
+    $launchedProcess = $null
+    try {
+        $launchKernel = Start-Kernel
+        Send-Request $launchKernel @{ id = 'launch-eof'; method = 'session.launch'; params = @{ command_line = $commandLine } }
+
+        for ($index = 0; $index -lt 10 -and -not $launchedProcessId; $index++) {
+            $message = Read-Message $launchKernel
+            if ($message.id -eq 'launch-eof') {
+                Assert-True $message.ok "session.launch failed before EOF cleanup"
+            } elseif ($message.event -eq 'session.stopped') {
+                $launchedProcessId = [int]$message.data.session.process_id
+                $launchedProcess = [System.Diagnostics.Process]::GetProcessById($launchedProcessId)
+                $null = $launchedProcess.Handle
+            }
+        }
+        Assert-True ($null -ne $launchedProcessId) "launched target did not reach its initial stop"
+
+        Stop-Kernel $launchKernel
+        Assert-True ($launchedProcess.WaitForExit(2000)) "launched target survived normal host shutdown"
+    } finally {
+        if ($launchKernel -and -not $launchKernel.HasExited) {
+            $launchKernel.Kill()
+            $launchKernel.WaitForExit()
+        }
+        Stop-ProcessObject $launchedProcess
+    }
+
+    $attachedStart = [System.Diagnostics.ProcessStartInfo]::new($TargetPath, '5000 37')
+    $attachedStart.UseShellExecute = $false
+    $attachedStart.CreateNoWindow = $true
+    $attachedTarget = [System.Diagnostics.Process]::Start($attachedStart)
+    $attachKernel = $null
+    try {
+        $attachKernel = Start-Kernel
+        Send-Request $attachKernel @{ id = 'attach-eof'; method = 'session.attach'; params = @{ pid = $attachedTarget.Id } }
+        $attached = $false
+
+        for ($index = 0; $index -lt 10 -and -not $attached; $index++) {
+            $message = Read-Message $attachKernel
+            if ($message.id -eq 'attach-eof') {
+                Assert-True $message.ok "session.attach failed before EOF cleanup"
+            } elseif ($message.event -eq 'session.stopped') {
+                $attached = $true
+            }
+        }
+        Assert-True $attached "attached target did not reach its initial stop"
+
+        Stop-Kernel $attachKernel
+        Assert-True ($attachedTarget.WaitForExit(8000)) "attached target did not resume after host shutdown"
+        Assert-True ($attachedTarget.ExitCode -eq 37) "attached target did not exit normally after host shutdown"
+    } finally {
+        if ($attachKernel -and -not $attachKernel.HasExited) {
+            $attachKernel.Kill()
+            $attachKernel.WaitForExit()
+        }
+        if (-not $attachedTarget.HasExited) {
+            $attachedTarget.Kill()
+            $attachedTarget.WaitForExit()
+        }
+    }
+
+    $crashKernel = $null
+    $crashTargetId = $null
+    $crashTarget = $null
+    try {
+        $crashKernel = Start-Kernel
+        $crashCommandLine = '"' + $TargetPath + '" 10000 23'
+        Send-Request $crashKernel @{
+            id = 'launch-crash'
+            method = 'session.launch'
+            params = @{ command_line = $crashCommandLine }
+        }
+
+        for ($index = 0; $index -lt 10 -and -not $crashTargetId; $index++) {
+            $message = Read-Message $crashKernel
+            if ($message.id -eq 'launch-crash') {
+                Assert-True $message.ok "session.launch failed before crash isolation check"
+            } elseif ($message.event -eq 'session.stopped') {
+                $crashTargetId = [int]$message.data.session.process_id
+            }
+        }
+        Assert-True ($null -ne $crashTargetId) "crash-isolation target did not reach its initial stop"
+
+        $crashTarget = Get-Process -Id $crashTargetId
+        $null = $crashTarget.Handle
+        $crashKernel.Kill()
+        $crashKernel.WaitForExit()
+        Assert-True ($crashTarget.WaitForExit(5000)) "launched target survived after the frontend was terminated"
+    } finally {
+        if ($crashKernel -and -not $crashKernel.HasExited) {
+            $crashKernel.Kill()
+            $crashKernel.WaitForExit()
+        }
+        Stop-ProcessObject $crashTarget
+    }
+
+    $attachCrashStart = [System.Diagnostics.ProcessStartInfo]::new($TargetPath, '8000 41')
+    $attachCrashStart.UseShellExecute = $false
+    $attachCrashStart.CreateNoWindow = $true
+    $attachCrashTarget = [System.Diagnostics.Process]::Start($attachCrashStart)
+    $attachCrashKernel = $null
+    $attachCrashWorker = $null
+    try {
+        $attachCrashKernel = Start-Kernel
+        $attachCrashWorker = Get-WorkerProcess $attachCrashKernel
+        Send-Request $attachCrashKernel @{
+            id = 'attach-crash'
+            method = 'session.attach'
+            params = @{ pid = $attachCrashTarget.Id }
+        }
+
+        $attached = $false
+        for ($index = 0; $index -lt 10 -and -not $attached; $index++) {
+            $message = Read-Message $attachCrashKernel
+            if ($message.id -eq 'attach-crash') {
+                Assert-True $message.ok "session.attach failed before frontend termination"
+            } elseif ($message.event -eq 'session.stopped') {
+                $attached = $true
+            }
+        }
+        Assert-True $attached "attached target did not stop before frontend termination"
+
+        $attachCrashKernel.Kill()
+        $attachCrashKernel.WaitForExit()
+        Assert-True ($attachCrashTarget.WaitForExit(12000)) "attached target did not resume after frontend termination"
+        Assert-True ($attachCrashTarget.ExitCode -eq 41) "attached target exit code changed after frontend termination"
+    } finally {
+        if ($attachCrashKernel -and -not $attachCrashKernel.HasExited) {
+            $attachCrashKernel.Kill()
+            $attachCrashKernel.WaitForExit()
+        }
+        if (-not $attachCrashTarget.HasExited) {
+            $attachCrashTarget.Kill()
+            $attachCrashTarget.WaitForExit()
+        }
+        Stop-ProcessObject $attachCrashWorker
+    }
+}
+
+function Test-ProbeIsolation {
+    $previousRuntime = $env:DBGENG_CLI_RUNTIME_DIR
+    $temporaryRuntime = Join-Path ([System.IO.Path]::GetTempPath()) ("dbgeng-cli-probe-" + [guid]::NewGuid())
+    $kernel = $null
+    try {
+        [System.IO.Directory]::CreateDirectory($temporaryRuntime) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $RuntimeDirectory 'dbgeng.dll') -Destination $temporaryRuntime
+        $env:DBGENG_CLI_RUNTIME_DIR = $temporaryRuntime
+        $kernel = Start-Kernel
+
+        Send-Request $kernel @{ id = 'probe-1'; method = 'probe'; params = @{} }
+        $first = Read-Message $kernel
+        Assert-True $first.ok "initial probe failed"
+        Assert-True $first.result.dbgeng.available "initial probe did not find the isolated runtime"
+
+        Move-Item -LiteralPath (Join-Path $temporaryRuntime 'dbgeng.dll') -Destination (Join-Path $temporaryRuntime 'dbgeng.disabled')
+        Send-Request $kernel @{ id = 'probe-2'; method = 'probe'; params = @{} }
+        $second = Read-Message $kernel
+        Assert-True $second.ok "second probe request failed"
+        Assert-True $second.result.dbgeng.available "probe was recomputed after the session worker started"
+        Assert-True ($second.result.dbgeng.dll_path -eq $first.result.dbgeng.dll_path) "probe runtime path changed within one worker"
+        Assert-True ($second.result.dbgeng.file_version -eq $first.result.dbgeng.file_version) "probe version changed within one worker"
+    } finally {
+        if ($kernel) {
+            Stop-Kernel $kernel
+        }
+        $env:DBGENG_CLI_RUNTIME_DIR = $previousRuntime
+        if ([System.IO.Directory]::Exists($temporaryRuntime)) {
+            [System.IO.Directory]::Delete($temporaryRuntime, $true)
+        }
+    }
+}
+
+function Test-HostProtection {
+    $kernel = $null
+    $workerProcess = $null
+    $completed = $false
+    try {
+        $kernel = Start-Kernel
+        $workerProcess = Get-WorkerProcess $kernel
+        Send-Request $kernel @{ id = 'attach-supervisor'; method = 'session.attach'; params = @{ pid = $kernel.Id } }
+        $message = Read-Message $kernel 3000
+        Assert-True (-not $message.ok) "session.attach unexpectedly accepted the supervisor process"
+        Assert-True ($message.error.code -eq 'invalid_target') "supervisor attach returned the wrong error"
+
+        Send-Request $kernel @{ id = 'status-after-reject'; method = 'session.status'; params = @{} }
+        $status = Read-Message $kernel 3000
+        Assert-True ($status.id -eq 'status-after-reject' -and $status.ok) "host became unresponsive after rejecting self-attach"
+        $completed = $true
+    } finally {
+        if ($completed) {
+            try {
+                Stop-Kernel $kernel
+            } finally {
+                Stop-ProcessObject $workerProcess
+            }
+        } else {
+            Stop-ProcessObject $workerProcess
+            if ($kernel -and -not $kernel.HasExited) {
+                $kernel.Kill()
+                $kernel.WaitForExit()
+            }
+        }
+    }
+}
+
+function Test-EventFairness {
+    $kernel = Start-Kernel
+    try {
+        $commandLine = '"' + $TargetPath + '" 10000 0'
+        Send-Request $kernel @{ id = 'launch-fairness'; method = 'session.launch'; params = @{ command_line = $commandLine } }
+        $requestCount = 240
+        for ($index = 0; $index -lt $requestCount; $index++) {
+            Send-Request $kernel @{ id = "status-$index"; method = 'session.status'; params = @{} }
+        }
+
+        $sessionId = $null
+        $stopped = $false
+        $successfulStatusesBeforeStop = 0
+        for ($index = 0; $index -lt 500 -and -not $stopped; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'launch-fairness') {
+                Assert-True $message.ok "session.launch failed during fairness test"
+                $sessionId = $message.result.session_id
+            } elseif ($message.event -eq 'session.stopped') {
+                if (-not $sessionId) { $sessionId = $message.session_id }
+                $stopped = $true
+            } elseif ($message.id -like 'status-*' -and $message.ok) {
+                $successfulStatusesBeforeStop++
+            }
+        }
+        Assert-True $stopped "initial debug event was starved by queued status requests"
+
+        Send-Request $kernel @{ id = 'terminate-fairness'; method = 'session.terminate'; params = @{ session_id = $sessionId } }
+        $terminated = $false
+        for ($index = 0; $index -lt 500 -and -not $terminated; $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'terminate-fairness') {
+                Assert-True $message.ok "session.terminate failed after fairness test"
+                $terminated = $true
+            }
+        }
+        Assert-True $terminated "session.terminate response was not received after fairness test"
+        Assert-True ($successfulStatusesBeforeStop -lt 120) "queued commands starved the initial debug event"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
+function Test-InputValidation {
+    $kernel = Start-Kernel
+    try {
+        $kernel.StandardInput.WriteLine('{"id":"nul-command","method":"session.launch","params":{"command_line":"\u0000ignored"}}')
+        $kernel.StandardInput.Flush()
+        $commandResponse = Read-Message $kernel
+
+        $commandLine = '"' + $TargetPath + '" 10000 0'
+        $encodedCommandLine = $commandLine | ConvertTo-Json -Compress
+        $kernel.StandardInput.WriteLine('{"id":"nul-directory","method":"session.launch","params":{"command_line":' + $encodedCommandLine + ',"initial_directory":"\u0000"}}')
+        $kernel.StandardInput.Flush()
+        $directoryResponse = Read-Message $kernel
+
+        Assert-True (-not $commandResponse.ok -and $commandResponse.error.code -eq 'invalid_params') "embedded NUL command line was not rejected during validation"
+        Assert-True (-not $directoryResponse.ok -and $directoryResponse.error.code -eq 'invalid_params') "embedded NUL initial directory was not rejected during validation"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
+try {
+    switch ($Scenario) {
+        'launch-exit' { Test-LaunchExit }
+        'interrupt-terminate' { Test-InterruptTerminate }
+        'attach-detach' { Test-AttachDetach }
+        'isolation' { Test-SessionIsolation }
+        'cleanup-isolation' { Test-CleanupIsolation }
+        'probe-isolation' { Test-ProbeIsolation }
+        'host-protection' { Test-HostProtection }
+        'event-fairness' { Test-EventFairness }
+        'input-validation' { Test-InputValidation }
+    }
+} catch {
+    Write-Error "$($_.Exception.Message)`n$($_.ScriptStackTrace)"
+    exit 1
+}
