@@ -30,12 +30,6 @@ enum class StepKind {
     out,
 };
 
-enum class TypeZeroStepDisposition {
-    fall_through,
-    wait_for_event,
-    complete_step,
-};
-
 struct StopDetails {
     std::string reason;
     std::optional<std::uint32_t> process_id;
@@ -130,8 +124,6 @@ struct SessionCommand {
 const char* session_state_name(SessionState state);
 const char* session_kind_name(SessionKind kind);
 const char* step_kind_name(StepKind kind);
-TypeZeroStepDisposition type_zero_step_disposition(const std::optional<StepKind>& pending_step,
-                                                   bool execution_is_break);
 
 class DebugSession final {
 public:

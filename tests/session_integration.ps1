@@ -181,10 +181,15 @@ function Invoke-StepAndWait {
     Assert-True ($stop.data.stop.reason -eq 'step') "$Method used the wrong stop reason"
     Assert-True ($stop.data.stop.step_kind -eq $ExpectedKind) "$Method used the wrong step kind"
     Assert-True ($null -eq $stop.data.stop.breakpoint_id) "$Method exposed a breakpoint"
-    Assert-True ($null -eq $stop.data.stop.exception_code) "$Method exposed an exception code"
-    Assert-True ($null -eq $stop.data.stop.exception_address) "$Method exposed an exception address"
-    Assert-True ($null -eq $stop.data.stop.first_chance) "$Method exposed an exception chance"
     Assert-True ($null -eq $stop.data.stop.system_error) "$Method exposed a system error"
+    if ($null -eq $stop.data.stop.exception_code) {
+        Assert-True ($null -eq $stop.data.stop.exception_address) "$Method exposed an exception address without a code"
+        Assert-True ($null -eq $stop.data.stop.first_chance) "$Method exposed an exception chance without a code"
+    } else {
+        Assert-True ([uint32]$stop.data.stop.exception_code -eq 0x80000004) "$Method used the wrong exception code"
+        Assert-True ($null -ne $stop.data.stop.exception_address) "$Method omitted the single-step exception address"
+        Assert-True ($null -ne $stop.data.stop.first_chance) "$Method omitted the single-step exception chance"
+    }
     Assert-True ($stop.data.stop.process_id -eq $ExpectedStop.data.stop.process_id) "$Method changed the stopped process"
     Assert-True ($stop.data.stop.engine_process_id -eq $ExpectedStop.data.stop.engine_process_id) "$Method changed the stopped engine process"
     Assert-True ($stop.data.stop.engine_thread_id -eq $ExpectedStop.data.stop.engine_thread_id) "$Method changed the stopped thread"

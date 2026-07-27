@@ -1,6 +1,7 @@
 #include "session.hpp"
 
 #include "backend.hpp"
+#include "type_zero_step.hpp"
 
 #include <Windows.h>
 #include <DbgEng.h>
@@ -357,16 +358,6 @@ const char* step_kind_name(StepKind kind) {
     case StepKind::out: return "out";
     }
     return "into";
-}
-
-TypeZeroStepDisposition type_zero_step_disposition(const std::optional<StepKind>& pending_step,
-                                                    bool execution_is_break) {
-    if (!pending_step.has_value() ||
-        (*pending_step != StepKind::into && *pending_step != StepKind::over)) {
-        return TypeZeroStepDisposition::fall_through;
-    }
-    return execution_is_break ? TypeZeroStepDisposition::complete_step
-                              : TypeZeroStepDisposition::wait_for_event;
 }
 
 class DebugSession::Impl final {
@@ -1116,16 +1107,16 @@ private:
             fail_active_session("GetLastEventInformation failed with " + hresult_text(result));
             return;
         }
-        if (event_type == 0 && pending_step_.has_value() &&
-            (*pending_step_ == StepKind::into || *pending_step_ == StepKind::over)) {
+        if (event_type == 0 &&
+            type_zero_event_route(pending_step_, std::nullopt) == TypeZeroEventRoute::query_execution_status) {
             ULONG execution_status = 0;
             const HRESULT status_result = engine_.control->GetExecutionStatus(&execution_status);
             if (FAILED(status_result)) {
                 fail_active_session("GetExecutionStatus failed with " + hresult_text(status_result));
                 return;
             }
-            if (type_zero_step_disposition(pending_step_, execution_status == DEBUG_STATUS_BREAK) !=
-                TypeZeroStepDisposition::complete_step) {
+            if (type_zero_event_route(pending_step_, execution_status == DEBUG_STATUS_BREAK) !=
+                TypeZeroEventRoute::complete_step) {
                 return;
             }
 

@@ -58,6 +58,16 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME protocol_tests COMMAND protocol_tests)
+
+    add_executable(type_zero_step_tests tests/type_zero_step_tests.cpp)
+    target_include_directories(type_zero_step_tests PRIVATE src)
+    target_compile_features(type_zero_step_tests PRIVATE cxx_std_20)
+
+    if(MSVC)
+        target_compile_options(type_zero_step_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME type_zero_step_tests COMMAND type_zero_step_tests)
     add_test(NAME backend_probe COMMAND dbgeng-host --probe)
     set(dbgeng_test_runtime "$ENV{SystemRoot}\\System32")
     if(CMAKE_SIZEOF_VOID_P EQUAL 4)
