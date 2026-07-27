@@ -76,7 +76,8 @@ if(BUILD_TESTING)
             probe-isolation
             host-protection
             event-fairness
-            input-validation)
+            input-validation
+            breakpoints)
         add_test(
             NAME session_${session_scenario}
             COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass

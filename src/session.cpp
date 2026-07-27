@@ -16,7 +16,9 @@
 #include <iomanip>
 #include <mutex>
 #include <new>
+#include <set>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -27,6 +29,8 @@ using DebugCreateFunction = HRESULT(WINAPI*)(REFIID interface_id, void** interfa
 
 constexpr ULONG kDebugEventWaitTimeoutMilliseconds = 50;
 constexpr std::size_t kMaximumPendingCommands = 256;
+constexpr std::size_t kMaximumUserBreakpoints = 1024;
+constexpr std::size_t kMaximumBreakpointExpressionBytes = 4096;
 
 std::optional<std::wstring> wide_from_utf8(const std::string& value) {
     if (value.empty()) {
@@ -40,6 +44,23 @@ std::optional<std::wstring> wide_from_utf8(const std::string& value) {
     std::wstring output(static_cast<std::size_t>(size), L'\0');
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
                             output.data(), size) != size) {
+        return std::nullopt;
+    }
+    return output;
+}
+
+std::optional<std::string> utf8_from_wide(const std::wstring& value) {
+    if (value.empty()) {
+        return std::string{};
+    }
+    const int size = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return std::nullopt;
+    }
+    std::string output(static_cast<std::size_t>(size), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+                            output.data(), size, nullptr, nullptr) != size) {
         return std::nullopt;
     }
     return output;
@@ -171,14 +192,18 @@ public:
 
         result = base_client->QueryInterface(__uuidof(IDebugClient5), reinterpret_cast<void**>(&client));
         if (SUCCEEDED(result)) {
-            result = base_client->QueryInterface(__uuidof(IDebugControl), reinterpret_cast<void**>(&control));
+            result = base_client->QueryInterface(__uuidof(IDebugControl4), reinterpret_cast<void**>(&control));
+        }
+        if (SUCCEEDED(result)) {
+            result = base_client->QueryInterface(__uuidof(IDebugControl), reinterpret_cast<void**>(&signal_control));
         }
         if (SUCCEEDED(result)) {
             result = base_client->QueryInterface(__uuidof(IDebugSystemObjects), reinterpret_cast<void**>(&system_objects));
         }
         base_client->Release();
 
-        if (FAILED(result) || client == nullptr || control == nullptr || system_objects == nullptr) {
+        if (FAILED(result) || client == nullptr || control == nullptr || signal_control == nullptr ||
+            system_objects == nullptr) {
             error = "required DbgEng session interfaces are unavailable: " + hresult_text(result);
             reset();
             return false;
@@ -212,6 +237,7 @@ public:
             client->SetEventCallbacks(nullptr);
         }
         release_interface(system_objects);
+        release_interface(signal_control);
         release_interface(control);
         release_interface(client);
         if (module_ != nullptr) {
@@ -223,7 +249,8 @@ public:
     bool loaded() const { return client != nullptr; }
 
     IDebugClient5* client = nullptr;
-    IDebugControl* control = nullptr;
+    IDebugControl4* control = nullptr;
+    IDebugControl* signal_control = nullptr;
     IDebugSystemObjects* system_objects = nullptr;
 
 private:
@@ -475,6 +502,11 @@ private:
         case SessionCommandType::detach: return end_session(command, "detach", DEBUG_END_ACTIVE_DETACH);
         case SessionCommandType::terminate: return end_session(command, "terminate", DEBUG_END_ACTIVE_TERMINATE);
         case SessionCommandType::close: return close(command);
+        case SessionCommandType::breakpoint_add: return breakpoint_add(command);
+        case SessionCommandType::breakpoint_list: return breakpoint_list(command);
+        case SessionCommandType::breakpoint_enable: return breakpoint_set_enabled(command, true);
+        case SessionCommandType::breakpoint_disable: return breakpoint_set_enabled(command, false);
+        case SessionCommandType::breakpoint_remove: return breakpoint_remove(command);
         }
         return CommandOutcome{failure("internal_error", "unknown session command"), std::nullopt};
     }
@@ -540,6 +572,7 @@ private:
     }
 
     void begin_session(SessionKind kind, std::optional<std::uint32_t> process_id) {
+        user_breakpoint_ids_.clear();
         snapshot_ = SessionSnapshot{};
         snapshot_.state = SessionState::initializing;
         snapshot_.kind = kind;
@@ -585,6 +618,199 @@ private:
         return CommandOutcome{success("interrupt_requested", snapshot_.session_id), std::nullopt};
     }
 
+    std::optional<SessionReply> validate_stopped_session(const std::string& session_id,
+                                                         std::string_view method) const {
+        if (const auto invalid = validate_active_session(session_id); invalid.has_value()) {
+            return invalid;
+        }
+        if (snapshot_.state != SessionState::stopped) {
+            return failure("invalid_state", std::string(method) + " requires a stopped session");
+        }
+        return std::nullopt;
+    }
+
+    bool read_breakpoint_details(IDebugBreakpoint2* breakpoint, BreakpointDetails& details, std::string& error) const {
+        DEBUG_BREAKPOINT_PARAMETERS parameters{};
+        HRESULT result = breakpoint->GetParameters(&parameters);
+        if (FAILED(result)) {
+            error = "GetParameters failed with " + hresult_text(result);
+            return false;
+        }
+
+        ULONG expression_size = 0;
+        result = breakpoint->GetOffsetExpressionWide(nullptr, 0, &expression_size);
+        if (FAILED(result)) {
+            error = "GetOffsetExpressionWide failed with " + hresult_text(result);
+            return false;
+        }
+        std::wstring expression(expression_size, L'\0');
+        result = breakpoint->GetOffsetExpressionWide(expression.data(), expression_size, &expression_size);
+        if (FAILED(result)) {
+            error = "GetOffsetExpressionWide failed with " + hresult_text(result);
+            return false;
+        }
+        if (!expression.empty() && expression.back() == L'\0') {
+            expression.pop_back();
+        }
+        const auto encoded = utf8_from_wide(expression);
+        if (!encoded.has_value()) {
+            error = "breakpoint expression is not valid UTF-16";
+            return false;
+        }
+
+        details.id = parameters.Id;
+        details.expression = *encoded;
+        details.enabled = (parameters.Flags & DEBUG_BREAKPOINT_ENABLED) != 0;
+        details.deferred = (parameters.Flags & DEBUG_BREAKPOINT_DEFERRED) != 0;
+        details.offset = details.deferred || parameters.Offset == DEBUG_INVALID_OFFSET
+                             ? std::nullopt
+                             : std::optional<std::uint64_t>(parameters.Offset);
+        return true;
+    }
+
+    CommandOutcome breakpoint_add(const SessionCommand& command) {
+        if (const auto invalid = validate_stopped_session(command.session_id, "session.breakpoint.add"); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        if (command.breakpoint_expression.empty() ||
+            command.breakpoint_expression.size() > kMaximumBreakpointExpressionBytes) {
+            return CommandOutcome{failure("invalid_breakpoint", "breakpoint expression is invalid"), std::nullopt};
+        }
+        if (user_breakpoint_ids_.size() >= kMaximumUserBreakpoints) {
+            return CommandOutcome{failure("breakpoint_limit", "maximum user breakpoint count exceeded"), std::nullopt};
+        }
+        const auto expression = wide_from_utf8(command.breakpoint_expression);
+        if (!expression.has_value()) {
+            return CommandOutcome{failure("invalid_encoding", "breakpoint expression must be valid UTF-8"), std::nullopt};
+        }
+
+        IDebugBreakpoint2* breakpoint = nullptr;
+        HRESULT result = engine_.control->AddBreakpoint2(DEBUG_BREAKPOINT_CODE, DEBUG_ANY_ID, &breakpoint);
+        if (FAILED(result) || breakpoint == nullptr) {
+            return CommandOutcome{failure("dbgeng_error", "AddBreakpoint2 failed with " + hresult_text(result)),
+                                  std::nullopt};
+        }
+        const auto cleanup = [this, &breakpoint] {
+            engine_.control->RemoveBreakpoint2(breakpoint);
+            release_interface(breakpoint);
+        };
+        result = breakpoint->SetOffsetExpressionWide(expression->c_str());
+        if (FAILED(result)) {
+            cleanup();
+            return CommandOutcome{failure("dbgeng_error", "SetOffsetExpressionWide failed with " + hresult_text(result)),
+                                  std::nullopt};
+        }
+        result = breakpoint->AddFlags(DEBUG_BREAKPOINT_ENABLED);
+        if (FAILED(result)) {
+            cleanup();
+            return CommandOutcome{failure("dbgeng_error", "AddFlags failed with " + hresult_text(result)), std::nullopt};
+        }
+        ULONG id = 0;
+        result = breakpoint->GetId(&id);
+        if (FAILED(result)) {
+            cleanup();
+            return CommandOutcome{failure("dbgeng_error", "GetId failed with " + hresult_text(result)), std::nullopt};
+        }
+        BreakpointDetails details;
+        std::string error;
+        if (!read_breakpoint_details(breakpoint, details, error)) {
+            cleanup();
+            return CommandOutcome{failure("dbgeng_error", std::move(error)), std::nullopt};
+        }
+        release_interface(breakpoint);
+        user_breakpoint_ids_.insert(id);
+        SessionReply reply = success("breakpoint_add", snapshot_.session_id);
+        reply.breakpoint = std::move(details);
+        return CommandOutcome{std::move(reply), std::nullopt};
+    }
+
+    CommandOutcome breakpoint_list(const SessionCommand& command) {
+        if (const auto invalid = validate_stopped_session(command.session_id, "session.breakpoint.list"); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        std::vector<BreakpointDetails> breakpoints;
+        breakpoints.reserve(user_breakpoint_ids_.size());
+        for (const std::uint32_t id : user_breakpoint_ids_) {
+            IDebugBreakpoint2* breakpoint = nullptr;
+            const HRESULT result = engine_.control->GetBreakpointById2(id, &breakpoint);
+            if (FAILED(result) || breakpoint == nullptr) {
+                return CommandOutcome{failure("dbgeng_error", "GetBreakpointById2 failed with " + hresult_text(result)),
+                                      std::nullopt};
+            }
+            BreakpointDetails details;
+            std::string error;
+            const bool read = read_breakpoint_details(breakpoint, details, error);
+            release_interface(breakpoint);
+            if (!read) {
+                return CommandOutcome{failure("dbgeng_error", std::move(error)), std::nullopt};
+            }
+            breakpoints.push_back(std::move(details));
+        }
+        SessionReply reply = success("breakpoint_list", snapshot_.session_id);
+        reply.breakpoints = std::move(breakpoints);
+        return CommandOutcome{std::move(reply), std::nullopt};
+    }
+
+    CommandOutcome breakpoint_set_enabled(const SessionCommand& command, bool enabled) {
+        const std::string_view method = enabled ? "session.breakpoint.enable" : "session.breakpoint.disable";
+        if (const auto invalid = validate_stopped_session(command.session_id, method); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        if (!command.breakpoint_id.has_value() || !user_breakpoint_ids_.contains(*command.breakpoint_id)) {
+            return CommandOutcome{failure("breakpoint_not_found", "breakpoint_id is not owned by this session"), std::nullopt};
+        }
+        IDebugBreakpoint2* breakpoint = nullptr;
+        HRESULT result = engine_.control->GetBreakpointById2(*command.breakpoint_id, &breakpoint);
+        if (FAILED(result) || breakpoint == nullptr) {
+            return CommandOutcome{failure("dbgeng_error", "GetBreakpointById2 failed with " + hresult_text(result)),
+                                  std::nullopt};
+        }
+        result = enabled ? breakpoint->AddFlags(DEBUG_BREAKPOINT_ENABLED)
+                         : breakpoint->RemoveFlags(DEBUG_BREAKPOINT_ENABLED);
+        if (FAILED(result)) {
+            release_interface(breakpoint);
+            return CommandOutcome{failure("dbgeng_error", std::string(enabled ? "AddFlags" : "RemoveFlags") +
+                                                         " failed with " + hresult_text(result)),
+                                  std::nullopt};
+        }
+        BreakpointDetails details;
+        std::string error;
+        const bool read = read_breakpoint_details(breakpoint, details, error);
+        release_interface(breakpoint);
+        if (!read) {
+            return CommandOutcome{failure("dbgeng_error", std::move(error)), std::nullopt};
+        }
+        SessionReply reply = success(enabled ? "breakpoint_enable" : "breakpoint_disable", snapshot_.session_id);
+        reply.breakpoint = std::move(details);
+        return CommandOutcome{std::move(reply), std::nullopt};
+    }
+
+    CommandOutcome breakpoint_remove(const SessionCommand& command) {
+        if (const auto invalid = validate_stopped_session(command.session_id, "session.breakpoint.remove"); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        if (!command.breakpoint_id.has_value() || !user_breakpoint_ids_.contains(*command.breakpoint_id)) {
+            return CommandOutcome{failure("breakpoint_not_found", "breakpoint_id is not owned by this session"), std::nullopt};
+        }
+        IDebugBreakpoint2* breakpoint = nullptr;
+        HRESULT result = engine_.control->GetBreakpointById2(*command.breakpoint_id, &breakpoint);
+        if (FAILED(result) || breakpoint == nullptr) {
+            return CommandOutcome{failure("dbgeng_error", "GetBreakpointById2 failed with " + hresult_text(result)),
+                                  std::nullopt};
+        }
+        result = engine_.control->RemoveBreakpoint2(breakpoint);
+        release_interface(breakpoint);
+        if (FAILED(result)) {
+            return CommandOutcome{failure("dbgeng_error", "RemoveBreakpoint2 failed with " + hresult_text(result)),
+                                  std::nullopt};
+        }
+        const std::uint32_t id = *command.breakpoint_id;
+        user_breakpoint_ids_.erase(id);
+        SessionReply reply = success("breakpoint_remove", snapshot_.session_id);
+        reply.breakpoint_id = id;
+        return CommandOutcome{std::move(reply), std::nullopt};
+    }
+
     CommandOutcome close(const SessionCommand& command) {
         if (snapshot_.state == SessionState::empty) {
             return CommandOutcome{failure("session_not_found", "there is no session to close"), std::nullopt};
@@ -611,6 +837,7 @@ private:
 
     CommandOutcome reset_session(std::string action, HRESULT cleanup_result) {
         const std::string session_id = snapshot_.session_id.value_or("");
+        user_breakpoint_ids_.clear();
         snapshot_ = SessionSnapshot{};
         isolation_options_pending_ = false;
         clear_engine_and_publish();
@@ -713,6 +940,7 @@ private:
             snapshot_.state = SessionState::exited;
             snapshot_.exit_code = exit_code;
             snapshot_.last_stop.reset();
+            user_breakpoint_ids_.clear();
 
             SessionEvent event;
             event.name = "session.exited";
@@ -775,6 +1003,7 @@ private:
         }
         snapshot_.state = SessionState::failed;
         isolation_options_pending_ = false;
+        user_breakpoint_ids_.clear();
         publish_state();
 
         SessionEvent event;
@@ -787,6 +1016,7 @@ private:
     }
 
     void cleanup_for_shutdown() {
+        user_breakpoint_ids_.clear();
         if (snapshot_.state == SessionState::empty) {
             if (engine_.loaded()) {
                 clear_engine_and_publish();
@@ -804,6 +1034,7 @@ private:
         }
         snapshot_ = SessionSnapshot{};
         isolation_options_pending_ = false;
+        user_breakpoint_ids_.clear();
         publish_state();
 
         SessionEvent event;
@@ -892,7 +1123,7 @@ private:
     void publish_state() {
         std::lock_guard signal_lock(signal_mutex_);
         published_snapshot_ = snapshot_;
-        signal_control_ = engine_.loaded() ? engine_.control : nullptr;
+        signal_control_ = engine_.loaded() ? engine_.signal_control : nullptr;
         wait_state_changed_.notify_all();
     }
 
@@ -902,7 +1133,7 @@ private:
             engine_.control->GetInterrupt();
         }
         published_snapshot_ = snapshot_;
-        signal_control_ = engine_.loaded() ? engine_.control : nullptr;
+        signal_control_ = engine_.loaded() ? engine_.signal_control : nullptr;
         wait_state_changed_.notify_all();
     }
 
@@ -951,6 +1182,7 @@ private:
 
     Engine engine_;
     SessionSnapshot snapshot_;
+    std::set<std::uint32_t> user_breakpoint_ids_;
     std::uint64_t session_generation_ = 0;
     std::uint64_t event_sequence_ = 0;
     bool isolation_options_pending_ = false;

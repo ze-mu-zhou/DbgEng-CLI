@@ -91,6 +91,17 @@ std::string snapshot_json(const dbgeng_cli::SessionSnapshot& snapshot) {
     return json;
 }
 
+std::string breakpoint_json(const dbgeng_cli::BreakpointDetails& breakpoint) {
+    std::string json = "{\"id\":" + std::to_string(breakpoint.id);
+    json += ",\"expression\":" + dbgeng_cli::json_escape(breakpoint.expression);
+    json += ",\"enabled\":" + std::string(breakpoint.enabled ? "true" : "false");
+    json += ",\"deferred\":" + std::string(breakpoint.deferred ? "true" : "false");
+    json += ",\"offset\":" +
+            (breakpoint.offset.has_value() ? hex_address(*breakpoint.offset) : std::string("null"));
+    json += '}';
+    return json;
+}
+
 std::string session_response(const std::optional<std::string>& id, const dbgeng_cli::SessionReply& reply) {
     if (!reply.ok) {
         return error_response(id, reply.code, reply.message);
@@ -98,7 +109,24 @@ std::string session_response(const std::optional<std::string>& id, const dbgeng_
     std::string response = "{\"id\":" + response_id(id) + ",\"ok\":true,\"result\":{\"action\":" +
                            dbgeng_cli::json_escape(reply.action);
     response += ",\"session_id\":" + optional_string(reply.affected_session_id);
-    response += ",\"session\":" + snapshot_json(reply.snapshot) + "}}";
+    response += ",\"session\":" + snapshot_json(reply.snapshot);
+    if (reply.breakpoint.has_value()) {
+        response += ",\"breakpoint\":" + breakpoint_json(*reply.breakpoint);
+    }
+    if (reply.breakpoints.has_value()) {
+        response += ",\"breakpoints\":[";
+        for (std::size_t index = 0; index < reply.breakpoints->size(); ++index) {
+            if (index != 0) {
+                response += ',';
+            }
+            response += breakpoint_json((*reply.breakpoints)[index]);
+        }
+        response += ']';
+    }
+    if (reply.breakpoint_id.has_value()) {
+        response += ",\"breakpoint_id\":" + std::to_string(*reply.breakpoint_id);
+    }
+    response += "}}";
     return response;
 }
 
@@ -279,6 +307,55 @@ bool build_session_command(const dbgeng_cli::Request& request, dbgeng_cli::Sessi
         return true;
     }
 
+    if (request.method == "session.breakpoint.add") {
+        if (!has_only_parameters(request, {"session_id", "expression"}, error) ||
+            !require_string_parameter(request, "session_id", command.session_id, error) ||
+            !require_string_parameter(request, "expression", command.breakpoint_expression, error)) {
+            return false;
+        }
+        if (command.breakpoint_expression.find('\0') != std::string::npos) {
+            error = "parameter expression must not contain U+0000";
+            return false;
+        }
+        if (command.breakpoint_expression.size() > 4096) {
+            error = "parameter expression exceeds 4096 bytes";
+            return false;
+        }
+        command.type = dbgeng_cli::SessionCommandType::breakpoint_add;
+        return true;
+    }
+    if (request.method == "session.breakpoint.list") {
+        if (!has_only_parameters(request, {"session_id"}, error) ||
+            !require_string_parameter(request, "session_id", command.session_id, error)) {
+            return false;
+        }
+        command.type = dbgeng_cli::SessionCommandType::breakpoint_list;
+        return true;
+    }
+    if (request.method == "session.breakpoint.enable" || request.method == "session.breakpoint.disable" ||
+        request.method == "session.breakpoint.remove") {
+        if (!has_only_parameters(request, {"session_id", "breakpoint_id"}, error) ||
+            !require_string_parameter(request, "session_id", command.session_id, error)) {
+            return false;
+        }
+        const auto* breakpoint_id = dbgeng_cli::find_parameter(request, "breakpoint_id");
+        if (breakpoint_id == nullptr || breakpoint_id->type != dbgeng_cli::JsonValue::Type::integer ||
+            breakpoint_id->integer_value < 0 ||
+            breakpoint_id->integer_value > std::numeric_limits<std::uint32_t>::max()) {
+            error = "parameter breakpoint_id must be an integer between 0 and 4294967295";
+            return false;
+        }
+        command.breakpoint_id = static_cast<std::uint32_t>(breakpoint_id->integer_value);
+        if (request.method == "session.breakpoint.enable") {
+            command.type = dbgeng_cli::SessionCommandType::breakpoint_enable;
+        } else if (request.method == "session.breakpoint.disable") {
+            command.type = dbgeng_cli::SessionCommandType::breakpoint_disable;
+        } else {
+            command.type = dbgeng_cli::SessionCommandType::breakpoint_remove;
+        }
+        return true;
+    }
+
     if (!has_only_parameters(request, {"session_id"}, error) ||
         !require_string_parameter(request, "session_id", command.session_id, error)) {
         return false;
@@ -307,7 +384,9 @@ bool is_session_method(std::string_view method) {
 bool is_known_session_method(std::string_view method) {
     return method == "session.launch" || method == "session.attach" || method == "session.status" ||
            method == "session.continue" || method == "session.interrupt" || method == "session.detach" ||
-           method == "session.terminate" || method == "session.close";
+           method == "session.terminate" || method == "session.close" || method == "session.breakpoint.add" ||
+           method == "session.breakpoint.list" || method == "session.breakpoint.enable" ||
+           method == "session.breakpoint.disable" || method == "session.breakpoint.remove";
 }
 
 enum class ReadLineResult {

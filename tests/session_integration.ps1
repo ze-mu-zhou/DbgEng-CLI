@@ -18,7 +18,8 @@ param(
         'probe-isolation',
         'host-protection',
         'event-fairness',
-        'input-validation'
+        'input-validation',
+        'breakpoints'
     )]
     [string]$Scenario
 )
@@ -117,6 +118,38 @@ function Stop-ProcessObject {
     } catch [System.InvalidOperationException] {
     } finally {
         $Process.Dispose()
+    }
+}
+
+function Start-LaunchedStoppedSession {
+    param([string]$Arguments = '10000 0')
+    $kernel = Start-Kernel
+    try {
+        $commandLine = '"' + $TargetPath + '" ' + $Arguments
+        Send-Request $kernel @{
+            id = 'feature-launch'
+            method = 'session.launch'
+            params = @{ command_line = $commandLine }
+        }
+        $sessionId = $null
+        $launchResponse = $false
+        $stopped = $false
+        for ($index = 0; $index -lt 20 -and (-not $launchResponse -or -not $stopped); $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'feature-launch') {
+                Assert-True $message.ok "feature session.launch failed"
+                $sessionId = $message.result.session_id
+                $launchResponse = $true
+            } elseif ($message.event -eq 'session.stopped') {
+                if (-not $sessionId) { $sessionId = $message.session_id }
+                $stopped = $true
+            }
+        }
+        Assert-True ($launchResponse -and $stopped -and $sessionId) "feature target did not reach its initial stop"
+        return [pscustomobject]@{ Kernel = $kernel; SessionId = $sessionId }
+    } catch {
+        Stop-Kernel $kernel
+        throw
     }
 }
 
@@ -585,6 +618,122 @@ function Test-InputValidation {
     }
 }
 
+function Test-Breakpoints {
+    $session = Start-LaunchedStoppedSession
+    $kernel = $session.Kernel
+    $sessionId = $session.SessionId
+    try {
+        $module = [System.IO.Path]::GetFileNameWithoutExtension($TargetPath)
+        $expression = "$module!dbgeng_cli_breakpoint_leaf"
+
+        Send-Request $kernel @{
+            id = 'bp-add'
+            method = 'session.breakpoint.add'
+            params = @{ session_id = $sessionId; expression = $expression }
+        }
+        $added = Read-Message $kernel
+        Assert-True ($added.id -eq 'bp-add' -and $added.ok) "breakpoint add failed"
+        Assert-True ($added.result.breakpoint.expression -eq $expression) "breakpoint expression changed"
+        Assert-True $added.result.breakpoint.enabled "new breakpoint was not enabled"
+        Assert-True (-not $added.result.breakpoint.deferred) "exported symbol breakpoint stayed deferred"
+        Assert-True ($added.result.breakpoint.offset -match '^0x[0-9a-f]+$') "breakpoint offset was not hexadecimal"
+        $breakpointId = [uint32]$added.result.breakpoint.id
+
+        Send-Request $kernel @{
+            id = 'bp-add-address'
+            method = 'session.breakpoint.add'
+            params = @{ session_id = $sessionId; expression = $added.result.breakpoint.offset }
+        }
+        $absolute = Read-Message $kernel
+        Assert-True ($absolute.ok -and -not $absolute.result.breakpoint.deferred) "absolute-address breakpoint failed"
+        Assert-True ($absolute.result.breakpoint.offset -eq $added.result.breakpoint.offset) "absolute breakpoint resolved to the wrong offset"
+        $absoluteId = [uint32]$absolute.result.breakpoint.id
+
+        $deferredExpression = 'dbgeng_cli_missing_module!dbgeng_cli_missing_symbol'
+        Send-Request $kernel @{
+            id = 'bp-add-deferred'
+            method = 'session.breakpoint.add'
+            params = @{ session_id = $sessionId; expression = $deferredExpression }
+        }
+        $deferred = Read-Message $kernel
+        Assert-True ($deferred.ok -and $deferred.result.breakpoint.deferred) "unresolved symbol breakpoint was not deferred"
+        Assert-True ($null -eq $deferred.result.breakpoint.offset) "deferred breakpoint exposed an offset"
+        $deferredId = [uint32]$deferred.result.breakpoint.id
+
+        Send-Request $kernel @{ id = 'bp-list'; method = 'session.breakpoint.list'; params = @{ session_id = $sessionId } }
+        $listed = Read-Message $kernel
+        Assert-True ($listed.ok -and @($listed.result.breakpoints).Count -eq 3) "breakpoint list did not contain all user breakpoints"
+        $listedIds = @($listed.result.breakpoints | ForEach-Object { [uint32]$_.id })
+        Assert-True ($listedIds -contains $breakpointId) "breakpoint list omitted the symbol breakpoint"
+        Assert-True ($listedIds -contains $absoluteId) "breakpoint list omitted the absolute breakpoint"
+        Assert-True ($listedIds -contains $deferredId) "breakpoint list omitted the deferred breakpoint"
+
+        foreach ($temporaryId in @($absoluteId, $deferredId)) {
+            Send-Request $kernel @{
+                id = "bp-remove-$temporaryId"
+                method = 'session.breakpoint.remove'
+                params = @{ session_id = $sessionId; breakpoint_id = $temporaryId }
+            }
+            $temporaryRemoved = Read-Message $kernel
+            Assert-True ($temporaryRemoved.ok -and [uint32]$temporaryRemoved.result.breakpoint_id -eq $temporaryId) "temporary breakpoint remove failed"
+        }
+
+        Send-Request $kernel @{
+            id = 'bp-disable'
+            method = 'session.breakpoint.disable'
+            params = @{ session_id = $sessionId; breakpoint_id = $breakpointId }
+        }
+        $disabled = Read-Message $kernel
+        Assert-True ($disabled.ok -and -not $disabled.result.breakpoint.enabled) "breakpoint disable failed"
+
+        Send-Request $kernel @{
+            id = 'bp-enable'
+            method = 'session.breakpoint.enable'
+            params = @{ session_id = $sessionId; breakpoint_id = $breakpointId }
+        }
+        $enabled = Read-Message $kernel
+        Assert-True ($enabled.ok -and $enabled.result.breakpoint.enabled) "breakpoint enable failed"
+
+        Send-Request $kernel @{
+            id = 'bp-enable-again'
+            method = 'session.breakpoint.enable'
+            params = @{ session_id = $sessionId; breakpoint_id = $breakpointId }
+        }
+        $enabledAgain = Read-Message $kernel
+        Assert-True ($enabledAgain.ok -and $enabledAgain.result.breakpoint.enabled) "breakpoint enable was not idempotent"
+
+        Send-Request $kernel @{ id = 'bp-continue'; method = 'session.continue'; params = @{ session_id = $sessionId } }
+        $continued = $false
+        $hit = $false
+        for ($index = 0; $index -lt 20 -and (-not $continued -or -not $hit); $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'bp-continue') {
+                Assert-True $message.ok "continue to breakpoint failed"
+                $continued = $true
+            } elseif ($message.event -eq 'session.stopped') {
+                Assert-True ($message.data.stop.reason -eq 'breakpoint') "breakpoint hit used the wrong stop reason"
+                Assert-True ([uint32]$message.data.stop.breakpoint_id -eq $breakpointId) "wrong breakpoint stopped execution"
+                $hit = $true
+            }
+        }
+        Assert-True ($continued -and $hit) "target did not hit the user breakpoint"
+
+        Send-Request $kernel @{
+            id = 'bp-remove'
+            method = 'session.breakpoint.remove'
+            params = @{ session_id = $sessionId; breakpoint_id = $breakpointId }
+        }
+        $removed = Read-Message $kernel
+        Assert-True ($removed.ok -and [uint32]$removed.result.breakpoint_id -eq $breakpointId) "breakpoint remove failed"
+
+        Send-Request $kernel @{ id = 'bp-terminate'; method = 'session.terminate'; params = @{ session_id = $sessionId } }
+        do { $terminated = Read-Message $kernel } until ($terminated.id -eq 'bp-terminate')
+        Assert-True $terminated.ok "breakpoint target termination failed"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
 try {
     switch ($Scenario) {
         'launch-exit' { Test-LaunchExit }
@@ -596,6 +745,7 @@ try {
         'host-protection' { Test-HostProtection }
         'event-fairness' { Test-EventFairness }
         'input-validation' { Test-InputValidation }
+        'breakpoints' { Test-Breakpoints }
     }
 } catch {
     Write-Error "$($_.Exception.Message)`n$($_.ScriptStackTrace)"
