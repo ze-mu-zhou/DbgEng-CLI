@@ -16,6 +16,7 @@
 #include <iomanip>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -71,6 +72,40 @@ std::string hresult_text(HRESULT result) {
     stream << "HRESULT 0x" << std::uppercase << std::hex << std::setfill('0') << std::setw(8)
            << static_cast<unsigned long>(result);
     return stream.str();
+}
+
+struct DebugValueFormat {
+    const char* name;
+    std::size_t byte_count;
+};
+
+std::optional<DebugValueFormat> debug_value_format(ULONG type) {
+    switch (type) {
+    case DEBUG_VALUE_INT8: return DebugValueFormat{"int8", 1};
+    case DEBUG_VALUE_INT16: return DebugValueFormat{"int16", 2};
+    case DEBUG_VALUE_INT32: return DebugValueFormat{"int32", 4};
+    case DEBUG_VALUE_INT64: return DebugValueFormat{"int64", 8};
+    case DEBUG_VALUE_FLOAT32: return DebugValueFormat{"float32", 4};
+    case DEBUG_VALUE_FLOAT64: return DebugValueFormat{"float64", 8};
+    case DEBUG_VALUE_FLOAT80: return DebugValueFormat{"float80", 10};
+    case DEBUG_VALUE_FLOAT82: return DebugValueFormat{"float82", 11};
+    case DEBUG_VALUE_FLOAT128: return DebugValueFormat{"float128", 16};
+    case DEBUG_VALUE_VECTOR64: return DebugValueFormat{"vector64", 8};
+    case DEBUG_VALUE_VECTOR128: return DebugValueFormat{"vector128", 16};
+    default: return std::nullopt;
+    }
+}
+
+std::string debug_value_hex(const DEBUG_VALUE& value, std::size_t byte_count) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string output = "0x";
+    output.reserve(2 + byte_count * 2);
+    for (std::size_t index = byte_count; index > 0; --index) {
+        const unsigned char byte = value.RawBytes[index - 1];
+        output.push_back(digits[byte >> 4]);
+        output.push_back(digits[byte & 0x0f]);
+    }
+    return output;
 }
 
 template <typename Interface>
@@ -200,10 +235,13 @@ public:
         if (SUCCEEDED(result)) {
             result = base_client->QueryInterface(__uuidof(IDebugSystemObjects), reinterpret_cast<void**>(&system_objects));
         }
+        if (SUCCEEDED(result)) {
+            result = base_client->QueryInterface(__uuidof(IDebugRegisters2), reinterpret_cast<void**>(&registers));
+        }
         base_client->Release();
 
         if (FAILED(result) || client == nullptr || control == nullptr || signal_control == nullptr ||
-            system_objects == nullptr) {
+            system_objects == nullptr || registers == nullptr) {
             error = "required DbgEng session interfaces are unavailable: " + hresult_text(result);
             reset();
             return false;
@@ -237,6 +275,7 @@ public:
             client->SetEventCallbacks(nullptr);
         }
         release_interface(system_objects);
+        release_interface(registers);
         release_interface(signal_control);
         release_interface(control);
         release_interface(client);
@@ -252,6 +291,7 @@ public:
     IDebugControl4* control = nullptr;
     IDebugControl* signal_control = nullptr;
     IDebugSystemObjects* system_objects = nullptr;
+    IDebugRegisters2* registers = nullptr;
 
 private:
     HMODULE module_ = nullptr;
@@ -507,6 +547,7 @@ private:
         case SessionCommandType::breakpoint_enable: return breakpoint_set_enabled(command, true);
         case SessionCommandType::breakpoint_disable: return breakpoint_set_enabled(command, false);
         case SessionCommandType::breakpoint_remove: return breakpoint_remove(command);
+        case SessionCommandType::registers_read: return registers_read(command);
         }
         return CommandOutcome{failure("internal_error", "unknown session command"), std::nullopt};
     }
@@ -627,6 +668,113 @@ private:
             return failure("invalid_state", std::string(method) + " requires a stopped session");
         }
         return std::nullopt;
+    }
+
+    std::optional<SessionReply> select_stopped_thread() const {
+        if (!snapshot_.last_stop.has_value() || !snapshot_.last_stop->engine_thread_id.has_value()) {
+            return failure("invalid_state", "the stopped event has no current thread");
+        }
+        const HRESULT result = engine_.system_objects->SetCurrentThreadId(*snapshot_.last_stop->engine_thread_id);
+        if (FAILED(result)) {
+            return failure("dbgeng_error", "SetCurrentThreadId failed with " + hresult_text(result));
+        }
+        return std::nullopt;
+    }
+
+    bool read_register_details(ULONG index, const DEBUG_VALUE& value, RegisterDetails& details,
+                               std::string& error) const {
+        ULONG name_size = 0;
+        DEBUG_REGISTER_DESCRIPTION description{};
+        HRESULT result = engine_.registers->GetDescriptionWide(index, nullptr, 0, &name_size, &description);
+        if (FAILED(result)) {
+            error = "GetDescriptionWide failed with " + hresult_text(result);
+            return false;
+        }
+        std::wstring name(name_size, L'\0');
+        result = engine_.registers->GetDescriptionWide(index, name.data(), name_size, &name_size, &description);
+        if (FAILED(result)) {
+            error = "GetDescriptionWide failed with " + hresult_text(result);
+            return false;
+        }
+        if (!name.empty() && name.back() == L'\0') {
+            name.pop_back();
+        }
+        const auto encoded_name = utf8_from_wide(name);
+        if (!encoded_name.has_value()) {
+            error = "register name is not valid UTF-16";
+            return false;
+        }
+        const auto format = debug_value_format(description.Type);
+        if (!format.has_value()) {
+            error = "register has an unsupported value type";
+            return false;
+        }
+        details.index = index;
+        details.name = *encoded_name;
+        details.type = format->name;
+        details.value = debug_value_hex(value, format->byte_count);
+        return true;
+    }
+
+    CommandOutcome registers_read(const SessionCommand& command) {
+        if (const auto invalid = validate_stopped_session(command.session_id, "session.registers.read"); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+        if (const auto invalid = select_stopped_thread(); invalid.has_value()) {
+            return CommandOutcome{std::move(*invalid), std::nullopt};
+        }
+
+        std::vector<RegisterDetails> registers;
+        if (command.register_name.has_value()) {
+            const auto name = wide_from_utf8(*command.register_name);
+            if (!name.has_value()) {
+                return CommandOutcome{failure("invalid_encoding", "register name must be valid UTF-8"), std::nullopt};
+            }
+            ULONG index = 0;
+            const HRESULT index_result = engine_.registers->GetIndexByNameWide(name->c_str(), &index);
+            if (FAILED(index_result)) {
+                return CommandOutcome{failure("register_not_found", "register name was not found"), std::nullopt};
+            }
+            DEBUG_VALUE value{};
+            const HRESULT value_result = engine_.registers->GetValue(index, &value);
+            if (FAILED(value_result)) {
+                return CommandOutcome{failure("dbgeng_error", "GetValue failed with " + hresult_text(value_result)),
+                                      std::nullopt};
+            }
+            RegisterDetails details;
+            std::string error;
+            if (!read_register_details(index, value, details, error)) {
+                return CommandOutcome{failure("dbgeng_error", std::move(error)), std::nullopt};
+            }
+            registers.push_back(std::move(details));
+        } else {
+            ULONG count = 0;
+            const HRESULT count_result = engine_.registers->GetNumberRegisters(&count);
+            if (FAILED(count_result)) {
+                return CommandOutcome{failure("dbgeng_error", "GetNumberRegisters failed with " + hresult_text(count_result)),
+                                      std::nullopt};
+            }
+            std::vector<ULONG> indices(count);
+            std::iota(indices.begin(), indices.end(), 0);
+            std::vector<DEBUG_VALUE> values(count);
+            const HRESULT values_result = engine_.registers->GetValues(count, indices.data(), 0, values.data());
+            if (FAILED(values_result)) {
+                return CommandOutcome{failure("dbgeng_error", "GetValues failed with " + hresult_text(values_result)),
+                                      std::nullopt};
+            }
+            registers.reserve(count);
+            for (ULONG index = 0; index < count; ++index) {
+                RegisterDetails details;
+                std::string error;
+                if (!read_register_details(indices[index], values[index], details, error)) {
+                    return CommandOutcome{failure("dbgeng_error", std::move(error)), std::nullopt};
+                }
+                registers.push_back(std::move(details));
+            }
+        }
+        SessionReply reply = success("registers_read", snapshot_.session_id);
+        reply.registers = std::move(registers);
+        return CommandOutcome{std::move(reply), std::nullopt};
     }
 
     bool read_breakpoint_details(IDebugBreakpoint2* breakpoint, BreakpointDetails& details, std::string& error) const {

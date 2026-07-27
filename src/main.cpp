@@ -102,6 +102,15 @@ std::string breakpoint_json(const dbgeng_cli::BreakpointDetails& breakpoint) {
     return json;
 }
 
+std::string register_json(const dbgeng_cli::RegisterDetails& value) {
+    std::string json = "{\"index\":" + std::to_string(value.index);
+    json += ",\"name\":" + dbgeng_cli::json_escape(value.name);
+    json += ",\"type\":" + dbgeng_cli::json_escape(value.type);
+    json += ",\"value\":" + dbgeng_cli::json_escape(value.value);
+    json += '}';
+    return json;
+}
+
 std::string session_response(const std::optional<std::string>& id, const dbgeng_cli::SessionReply& reply) {
     if (!reply.ok) {
         return error_response(id, reply.code, reply.message);
@@ -125,6 +134,16 @@ std::string session_response(const std::optional<std::string>& id, const dbgeng_
     }
     if (reply.breakpoint_id.has_value()) {
         response += ",\"breakpoint_id\":" + std::to_string(*reply.breakpoint_id);
+    }
+    if (reply.registers.has_value()) {
+        response += ",\"registers\":[";
+        for (std::size_t index = 0; index < reply.registers->size(); ++index) {
+            if (index != 0) {
+                response += ',';
+            }
+            response += register_json((*reply.registers)[index]);
+        }
+        response += ']';
     }
     response += "}}";
     return response;
@@ -356,6 +375,27 @@ bool build_session_command(const dbgeng_cli::Request& request, dbgeng_cli::Sessi
         return true;
     }
 
+    if (request.method == "session.registers.read") {
+        if (!has_only_parameters(request, {"session_id", "name"}, error) ||
+            !require_string_parameter(request, "session_id", command.session_id, error)) {
+            return false;
+        }
+        const auto* name = dbgeng_cli::find_parameter(request, "name");
+        if (name != nullptr) {
+            if (name->type != dbgeng_cli::JsonValue::Type::string || name->string_value.empty()) {
+                error = "parameter name must be a non-empty string";
+                return false;
+            }
+            if (name->string_value.find('\0') != std::string::npos) {
+                error = "parameter name must not contain U+0000";
+                return false;
+            }
+            command.register_name = name->string_value;
+        }
+        command.type = dbgeng_cli::SessionCommandType::registers_read;
+        return true;
+    }
+
     if (!has_only_parameters(request, {"session_id"}, error) ||
         !require_string_parameter(request, "session_id", command.session_id, error)) {
         return false;
@@ -386,7 +426,8 @@ bool is_known_session_method(std::string_view method) {
            method == "session.continue" || method == "session.interrupt" || method == "session.detach" ||
            method == "session.terminate" || method == "session.close" || method == "session.breakpoint.add" ||
            method == "session.breakpoint.list" || method == "session.breakpoint.enable" ||
-           method == "session.breakpoint.disable" || method == "session.breakpoint.remove";
+           method == "session.breakpoint.disable" || method == "session.breakpoint.remove" ||
+           method == "session.registers.read";
 }
 
 enum class ReadLineResult {

@@ -19,7 +19,8 @@ param(
         'host-protection',
         'event-fairness',
         'input-validation',
-        'breakpoints'
+        'breakpoints',
+        'registers'
     )]
     [string]$Scenario
 )
@@ -734,6 +735,49 @@ function Test-Breakpoints {
     }
 }
 
+function Test-Registers {
+    $session = Start-LaunchedStoppedSession
+    $kernel = $session.Kernel
+    $sessionId = $session.SessionId
+    try {
+        Send-Request $kernel @{ id = 'registers-all'; method = 'session.registers.read'; params = @{ session_id = $sessionId } }
+        $all = Read-Message $kernel
+        Assert-True ($all.id -eq 'registers-all' -and $all.ok) "reading all registers failed"
+        $registers = @($all.result.registers)
+        Assert-True ($registers.Count -gt 0) "register result was empty"
+        foreach ($register in $registers) {
+            Assert-True ($register.name -is [string] -and $register.name.Length -gt 0) "register name was empty"
+            Assert-True ($register.type -match '^(int8|int16|int32|int64|float32|float64|float80|float82|float128|vector64|vector128)$') "register type was invalid"
+            Assert-True ($register.value -match '^0x[0-9a-f]+$') "register value was not hexadecimal"
+        }
+
+        $selected = $registers[0]
+        Send-Request $kernel @{
+            id = 'register-one'
+            method = 'session.registers.read'
+            params = @{ session_id = $sessionId; name = $selected.name }
+        }
+        $one = Read-Message $kernel
+        Assert-True ($one.ok -and @($one.result.registers).Count -eq 1) "named register read did not return one item"
+        Assert-True ([uint32]$one.result.registers[0].index -eq [uint32]$selected.index) "named register returned the wrong index"
+        Assert-True ($one.result.registers[0].value -eq $selected.value) "named register value changed while stopped"
+
+        Send-Request $kernel @{
+            id = 'register-missing'
+            method = 'session.registers.read'
+            params = @{ session_id = $sessionId; name = '__dbgeng_cli_missing_register__' }
+        }
+        $missing = Read-Message $kernel
+        Assert-True (-not $missing.ok -and $missing.error.code -eq 'register_not_found') "unknown register returned the wrong error"
+
+        Send-Request $kernel @{ id = 'register-terminate'; method = 'session.terminate'; params = @{ session_id = $sessionId } }
+        do { $terminated = Read-Message $kernel } until ($terminated.id -eq 'register-terminate')
+        Assert-True $terminated.ok "register target termination failed"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
 try {
     switch ($Scenario) {
         'launch-exit' { Test-LaunchExit }
@@ -746,6 +790,7 @@ try {
         'event-fairness' { Test-EventFairness }
         'input-validation' { Test-InputValidation }
         'breakpoints' { Test-Breakpoints }
+        'registers' { Test-Registers }
     }
 } catch {
     Write-Error "$($_.Exception.Message)`n$($_.ScriptStackTrace)"

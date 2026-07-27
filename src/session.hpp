@@ -53,6 +53,13 @@ struct BreakpointDetails {
     std::optional<std::uint64_t> offset;
 };
 
+struct RegisterDetails {
+    std::uint32_t index = 0;
+    std::string name;
+    std::string type;
+    std::string value;
+};
+
 struct SessionReply {
     bool ok = false;
     std::string code;
@@ -63,6 +70,7 @@ struct SessionReply {
     std::optional<BreakpointDetails> breakpoint;
     std::optional<std::vector<BreakpointDetails>> breakpoints;
     std::optional<std::uint32_t> breakpoint_id;
+    std::optional<std::vector<RegisterDetails>> registers;
 };
 
 struct SessionEvent {
@@ -89,6 +97,7 @@ enum class SessionCommandType {
     breakpoint_enable,
     breakpoint_disable,
     breakpoint_remove,
+    registers_read,
 };
 
 struct SessionCommand {
@@ -99,6 +108,7 @@ struct SessionCommand {
     std::uint32_t process_id = 0;
     std::string breakpoint_expression;
     std::optional<std::uint32_t> breakpoint_id;
+    std::optional<std::string> register_name;
 };
 
 const char* session_state_name(SessionState state);
