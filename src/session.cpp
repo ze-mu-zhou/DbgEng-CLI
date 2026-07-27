@@ -692,7 +692,7 @@ private:
         }
         const auto cleanup = [this, &breakpoint] {
             engine_.control->RemoveBreakpoint2(breakpoint);
-            release_interface(breakpoint);
+            breakpoint = nullptr;
         };
         result = breakpoint->SetOffsetExpressionWide(expression->c_str());
         if (FAILED(result)) {
@@ -799,7 +799,7 @@ private:
                                   std::nullopt};
         }
         result = engine_.control->RemoveBreakpoint2(breakpoint);
-        release_interface(breakpoint);
+        breakpoint = nullptr;
         if (FAILED(result)) {
             return CommandOutcome{failure("dbgeng_error", "RemoveBreakpoint2 failed with " + hresult_text(result)),
                                   std::nullopt};
