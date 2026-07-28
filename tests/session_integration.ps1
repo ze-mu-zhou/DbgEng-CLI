@@ -1008,6 +1008,22 @@ function Test-Registers {
             Assert-True ($register.value -match '^0x[0-9a-f]+$') "register value was not hexadecimal"
         }
 
+        Send-Request $kernel @{
+            id = 'registers-null-name'
+            method = 'session.registers.read'
+            params = @{ session_id = $sessionId; name = $null }
+        }
+        $nullName = Read-Message $kernel
+        Assert-True ($nullName.id -eq 'registers-null-name' -and $nullName.ok) "reading all registers with a null name failed"
+        $nullNameRegisters = @($nullName.result.registers)
+        Assert-True ($nullNameRegisters.Count -eq $registers.Count) "null register name returned a different register count"
+        for ($index = 0; $index -lt $registers.Count; $index++) {
+            Assert-True ([uint32]$nullNameRegisters[$index].index -eq [uint32]$registers[$index].index) "null register name changed register index at position $index"
+            Assert-True ($nullNameRegisters[$index].name -eq $registers[$index].name) "null register name changed register name at position $index"
+            Assert-True ($nullNameRegisters[$index].type -eq $registers[$index].type) "null register name changed register type at position $index"
+            Assert-True ($nullNameRegisters[$index].value -eq $registers[$index].value) "null register name changed register value at position $index"
+        }
+
         $selected = $registers[0]
         Send-Request $kernel @{
             id = 'register-one'
