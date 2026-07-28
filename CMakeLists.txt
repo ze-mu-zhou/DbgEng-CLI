@@ -90,7 +90,8 @@ if(BUILD_TESTING)
             breakpoints
             registers
             step-basic
-            step-out)
+            step-out
+            debug-feature-isolation)
         add_test(
             NAME session_${session_scenario}
             COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass

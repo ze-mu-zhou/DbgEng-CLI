@@ -51,7 +51,8 @@ std::string probe_response(const std::optional<std::string>& id, const dbgeng_cl
     std::string response = "{\"id\":" + response_id(id) +
                            ",\"ok\":true,\"result\":{\"protocol\":\"dbgeng-jsonl-v2\",\"platform\":\"windows\",";
     response += "\"architecture\":" + dbgeng_cli::json_escape(probe.architecture) + ",\"capabilities\":[";
-    response += "\"probe\",\"session.launch\",\"session.attach\",\"session.control\",\"session.events\"],";
+    response += "\"probe\",\"session.launch\",\"session.attach\",\"session.control\",\"session.events\",";
+    response += "\"session.breakpoints\",\"session.stepping\",\"session.registers\"],";
     response += "\"dbgeng\":{\"available\":";
     response += probe.available ? "true" : "false";
     response += ",\"dll_path\":" +
@@ -380,20 +381,13 @@ bool build_session_command(const dbgeng_cli::Request& request, dbgeng_cli::Sessi
 
     if (request.method == "session.registers.read") {
         if (!has_only_parameters(request, {"session_id", "name"}, error) ||
-            !require_string_parameter(request, "session_id", command.session_id, error)) {
+            !require_string_parameter(request, "session_id", command.session_id, error) ||
+            !optional_string_parameter(request, "name", command.register_name, error)) {
             return false;
         }
-        const auto* name = dbgeng_cli::find_parameter(request, "name");
-        if (name != nullptr) {
-            if (name->type != dbgeng_cli::JsonValue::Type::string || name->string_value.empty()) {
-                error = "parameter name must be a non-empty string";
-                return false;
-            }
-            if (name->string_value.find('\0') != std::string::npos) {
-                error = "parameter name must not contain U+0000";
-                return false;
-            }
-            command.register_name = name->string_value;
+        if (command.register_name.has_value() && command.register_name->find('\0') != std::string::npos) {
+            error = "parameter name must not contain U+0000";
+            return false;
         }
         command.type = dbgeng_cli::SessionCommandType::registers_read;
         return true;

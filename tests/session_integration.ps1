@@ -22,7 +22,8 @@ param(
         'breakpoints',
         'registers',
         'step-basic',
-        'step-out'
+        'step-out',
+        'debug-feature-isolation'
     )]
     [string]$Scenario
 )
@@ -187,7 +188,7 @@ function Invoke-StepAndWait {
         Assert-True ($null -eq $stop.data.stop.exception_address) "$Method exposed an exception address without a code"
         Assert-True ($null -eq $stop.data.stop.first_chance) "$Method exposed an exception chance without a code"
     } else {
-        Assert-True ([uint32]$stop.data.stop.exception_code -eq 0x80000004) "$Method used the wrong exception code"
+        Assert-True ([uint32]$stop.data.stop.exception_code -eq 0x80000004L) "$Method used the wrong exception code"
         Assert-True ($null -ne $stop.data.stop.exception_address) "$Method omitted the single-step exception address"
         Assert-True ($null -ne $stop.data.stop.first_chance) "$Method omitted the single-step exception chance"
     }
@@ -655,8 +656,221 @@ function Test-InputValidation {
         $kernel.StandardInput.Flush()
         $directoryResponse = Read-Message $kernel
 
+        $kernel.StandardInput.WriteLine('{"id":"nul-breakpoint","method":"session.breakpoint.add","params":{"session_id":"unused","expression":"\u0000"}}')
+        $kernel.StandardInput.Flush()
+        $nulBreakpoint = Read-Message $kernel
+
+        $longExpression = 'a' * 4097
+        Send-Request $kernel @{
+            id = 'long-breakpoint'
+            method = 'session.breakpoint.add'
+            params = @{ session_id = 'unused'; expression = $longExpression }
+        }
+        $longBreakpoint = Read-Message $kernel
+
+        Send-Request $kernel @{
+            id = 'negative-breakpoint-id'
+            method = 'session.breakpoint.remove'
+            params = @{ session_id = 'unused'; breakpoint_id = -1 }
+        }
+        $negativeBreakpointId = Read-Message $kernel
+
+        Send-Request $kernel @{
+            id = 'large-breakpoint-id'
+            method = 'session.breakpoint.remove'
+            params = @{ session_id = 'unused'; breakpoint_id = 4294967296 }
+        }
+        $largeBreakpointId = Read-Message $kernel
+
+        Send-Request $kernel @{
+            id = 'null-register-name'
+            method = 'session.registers.read'
+            params = @{ session_id = 'unused'; name = $null }
+        }
+        $nullRegisterName = Read-Message $kernel
+
+        $featureRequests = @(
+            @{ method = 'session.breakpoint.add'; params = @{ session_id = 'unused'; expression = 'x' } },
+            @{ method = 'session.breakpoint.list'; params = @{ session_id = 'unused' } },
+            @{ method = 'session.breakpoint.enable'; params = @{ session_id = 'unused'; breakpoint_id = 0 } },
+            @{ method = 'session.breakpoint.disable'; params = @{ session_id = 'unused'; breakpoint_id = 0 } },
+            @{ method = 'session.breakpoint.remove'; params = @{ session_id = 'unused'; breakpoint_id = 0 } },
+            @{ method = 'session.step_into'; params = @{ session_id = 'unused' } },
+            @{ method = 'session.step_over'; params = @{ session_id = 'unused' } },
+            @{ method = 'session.step_out'; params = @{ session_id = 'unused' } },
+            @{ method = 'session.registers.read'; params = @{ session_id = 'unused' } }
+        )
+        foreach ($featureRequest in $featureRequests) {
+            Send-Request $kernel @{ id = $null; method = $featureRequest.method; params = $featureRequest.params }
+            $nullIdResponse = Read-Message $kernel
+            Assert-True (-not $nullIdResponse.ok -and $nullIdResponse.error.code -eq 'invalid_params') "$($featureRequest.method) accepted a null request ID"
+
+            $paramsWithUnknown = $featureRequest.params.Clone()
+            $paramsWithUnknown.unexpected = 1
+            Send-Request $kernel @{ id = "unknown-$($featureRequest.method)"; method = $featureRequest.method; params = $paramsWithUnknown }
+            $unknownResponse = Read-Message $kernel
+            Assert-True (-not $unknownResponse.ok -and $unknownResponse.error.code -eq 'invalid_params') "$($featureRequest.method) accepted an unknown parameter"
+        }
+
         Assert-True (-not $commandResponse.ok -and $commandResponse.error.code -eq 'invalid_params') "embedded NUL command line was not rejected during validation"
         Assert-True (-not $directoryResponse.ok -and $directoryResponse.error.code -eq 'invalid_params') "embedded NUL initial directory was not rejected during validation"
+        Assert-True (-not $nulBreakpoint.ok -and $nulBreakpoint.error.code -eq 'invalid_params') "embedded NUL breakpoint expression was not rejected during validation"
+        Assert-True (-not $longBreakpoint.ok -and $longBreakpoint.error.code -eq 'invalid_params') "oversized breakpoint expression was not rejected during validation"
+        Assert-True (-not $negativeBreakpointId.ok -and $negativeBreakpointId.error.code -eq 'invalid_params') "negative breakpoint ID was not rejected during validation"
+        Assert-True (-not $largeBreakpointId.ok -and $largeBreakpointId.error.code -eq 'invalid_params') "oversized breakpoint ID was not rejected during validation"
+        Assert-True (-not $nullRegisterName.ok -and $nullRegisterName.error.code -eq 'session_not_found') "null register name did not request all registers"
+    } finally {
+        Stop-Kernel $kernel
+    }
+}
+
+function Test-DebugFeatureIsolation {
+    $first = Start-LaunchedStoppedSession
+    $kernel = $first.Kernel
+    $firstSessionId = $first.SessionId
+    try {
+        Send-Request $kernel @{ id = 'feature-probe'; method = 'probe'; params = @{} }
+        $probe = Read-Message $kernel
+        Assert-True $probe.ok "feature probe failed"
+        Assert-True ($probe.result.capabilities -contains 'session.breakpoints') "breakpoint capability was missing"
+        Assert-True ($probe.result.capabilities -contains 'session.stepping') "stepping capability was missing"
+        Assert-True ($probe.result.capabilities -contains 'session.registers') "register capability was missing"
+
+        $module = [System.IO.Path]::GetFileNameWithoutExtension($TargetPath)
+        Send-Request $kernel @{
+            id = 'feature-first-add'
+            method = 'session.breakpoint.add'
+            params = @{ session_id = $firstSessionId; expression = "$module!dbgeng_cli_breakpoint_leaf" }
+        }
+        $firstAdded = Read-Message $kernel
+        Assert-True $firstAdded.ok "first-session breakpoint add failed"
+        $firstBreakpointId = [uint32]$firstAdded.result.breakpoint.id
+
+        Send-Request $kernel @{
+            id = 'feature-first-terminate'
+            method = 'session.terminate'
+            params = @{ session_id = $firstSessionId }
+        }
+        do { $firstTerminated = Read-Message $kernel } until ($firstTerminated.id -eq 'feature-first-terminate')
+        Assert-True $firstTerminated.ok "first feature session termination failed"
+
+        $commandLine = '"' + $TargetPath + '" 10000 0'
+        Send-Request $kernel @{
+            id = 'feature-second-launch'
+            method = 'session.launch'
+            params = @{ command_line = $commandLine }
+        }
+        $secondSessionId = $null
+        $secondLaunch = $false
+        $secondStopped = $false
+        for ($index = 0; $index -lt 20 -and (-not $secondLaunch -or -not $secondStopped); $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'feature-second-launch') {
+                Assert-True $message.ok "second feature session launch failed"
+                $secondSessionId = $message.result.session_id
+                $secondLaunch = $true
+            } elseif ($message.event -eq 'session.stopped') {
+                if (-not $secondSessionId) { $secondSessionId = $message.session_id }
+                $secondStopped = $true
+            }
+        }
+        Assert-True ($secondLaunch -and $secondStopped -and $secondSessionId) "second feature session did not stop"
+
+        Send-Request $kernel @{
+            id = 'feature-second-list'
+            method = 'session.breakpoint.list'
+            params = @{ session_id = $secondSessionId }
+        }
+        $secondList = Read-Message $kernel
+        Assert-True ($secondList.ok -and @($secondList.result.breakpoints).Count -eq 0) "breakpoints leaked into the second session"
+
+        Send-Request $kernel @{
+            id = 'feature-stale-session'
+            method = 'session.breakpoint.list'
+            params = @{ session_id = $firstSessionId }
+        }
+        $staleSession = Read-Message $kernel
+        Assert-True (-not $staleSession.ok -and $staleSession.error.code -eq 'session_mismatch') "stale session ID returned the wrong error"
+
+        Send-Request $kernel @{
+            id = 'feature-stale-breakpoint'
+            method = 'session.breakpoint.enable'
+            params = @{ session_id = $secondSessionId; breakpoint_id = $firstBreakpointId }
+        }
+        $staleBreakpoint = Read-Message $kernel
+        Assert-True (-not $staleBreakpoint.ok -and $staleBreakpoint.error.code -eq 'breakpoint_not_found') "old breakpoint ID affected the second session"
+
+        Send-Request $kernel @{
+            id = 'feature-zero-breakpoint'
+            method = 'session.breakpoint.enable'
+            params = @{ session_id = $secondSessionId; breakpoint_id = 0 }
+        }
+        $zeroBreakpoint = Read-Message $kernel
+        Assert-True (-not $zeroBreakpoint.ok -and $zeroBreakpoint.error.code -eq 'breakpoint_not_found') "breakpoint ID zero was rejected by parameter validation"
+
+        Send-Request $kernel @{
+            id = 'feature-missing-register'
+            method = 'session.registers.read'
+            params = @{ session_id = $secondSessionId; name = '__dbgeng_cli_missing_register__' }
+        }
+        $missingRegister = Read-Message $kernel
+        Assert-True (-not $missingRegister.ok -and $missingRegister.error.code -eq 'register_not_found') "missing register returned the wrong error"
+
+        Send-Request $kernel @{ id = 'feature-status'; method = 'session.status'; params = @{} }
+        $status = Read-Message $kernel
+        Assert-True ($status.ok -and $status.result.session.state -eq 'stopped') "failed feature request corrupted stopped state"
+
+        Send-Request $kernel @{
+            id = 'feature-running'
+            method = 'session.continue'
+            params = @{ session_id = $secondSessionId }
+        }
+        do { $running = Read-Message $kernel } until ($running.id -eq 'feature-running')
+        Assert-True ($running.ok -and $running.result.session.state -eq 'running') "second feature session did not start running"
+
+        $runningRequests = @(
+            @{ id = 'running-breakpoint-add'; method = 'session.breakpoint.add'; params = @{ session_id = $secondSessionId; expression = "$module!dbgeng_cli_breakpoint_leaf" } },
+            @{ id = 'running-breakpoints'; method = 'session.breakpoint.list'; params = @{ session_id = $secondSessionId } },
+            @{ id = 'running-breakpoint-enable'; method = 'session.breakpoint.enable'; params = @{ session_id = $secondSessionId; breakpoint_id = 0 } },
+            @{ id = 'running-breakpoint-disable'; method = 'session.breakpoint.disable'; params = @{ session_id = $secondSessionId; breakpoint_id = 0 } },
+            @{ id = 'running-breakpoint-remove'; method = 'session.breakpoint.remove'; params = @{ session_id = $secondSessionId; breakpoint_id = 0 } },
+            @{ id = 'running-registers'; method = 'session.registers.read'; params = @{ session_id = $secondSessionId } },
+            @{ id = 'running-step-into'; method = 'session.step_into'; params = @{ session_id = $secondSessionId } },
+            @{ id = 'running-step-over'; method = 'session.step_over'; params = @{ session_id = $secondSessionId } },
+            @{ id = 'running-step-out'; method = 'session.step_out'; params = @{ session_id = $secondSessionId } }
+        )
+        foreach ($request in $runningRequests) {
+            Send-Request $kernel $request
+            $response = Read-Message $kernel
+            Assert-True ($response.id -eq $request.id) "running-state response ordering changed unexpectedly"
+            Assert-True (-not $response.ok -and $response.error.code -eq 'invalid_state') "$($request.method) accepted a running session"
+        }
+
+        Send-Request $kernel @{
+            id = 'feature-interrupt'
+            method = 'session.interrupt'
+            params = @{ session_id = $secondSessionId }
+        }
+        $interruptAck = $false
+        $interruptStop = $false
+        for ($index = 0; $index -lt 20 -and (-not $interruptAck -or -not $interruptStop); $index++) {
+            $message = Read-Message $kernel
+            if ($message.id -eq 'feature-interrupt') {
+                Assert-True $message.ok "feature interrupt failed"
+                $interruptAck = $true
+            } elseif ($message.event -eq 'session.stopped') {
+                $interruptStop = $true
+            }
+        }
+        Assert-True ($interruptAck -and $interruptStop) "feature interrupt did not return to stopped state"
+
+        Send-Request $kernel @{
+            id = 'feature-second-terminate'
+            method = 'session.terminate'
+            params = @{ session_id = $secondSessionId }
+        }
+        do { $secondTerminated = Read-Message $kernel } until ($secondTerminated.id -eq 'feature-second-terminate')
+        Assert-True $secondTerminated.ok "second feature session termination failed"
     } finally {
         Stop-Kernel $kernel
     }
@@ -975,6 +1189,7 @@ try {
         'registers' { Test-Registers }
         'step-basic' { Test-StepBasic }
         'step-out' { Test-StepOut }
+        'debug-feature-isolation' { Test-DebugFeatureIsolation }
     }
 } catch {
     Write-Error "$($_.Exception.Message)`n$($_.ScriptStackTrace)"
