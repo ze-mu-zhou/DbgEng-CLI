@@ -1,6 +1,7 @@
 #include "session.hpp"
 
 #include "backend.hpp"
+#include "breakpoint_rollback.hpp"
 #include "type_zero_step.hpp"
 
 #include <Windows.h>
@@ -944,31 +945,38 @@ private:
             return CommandOutcome{failure("dbgeng_error", "AddBreakpoint2 failed with " + hresult_text(result)),
                                   std::nullopt};
         }
-        const auto cleanup = [this, &breakpoint] {
-            engine_.control->RemoveBreakpoint2(breakpoint);
-            breakpoint = nullptr;
+        const auto rollback = [this, &breakpoint](std::string_view context) {
+            detail::rollback_breakpoint_or_fail_session(
+                breakpoint,
+                [this](IDebugBreakpoint2* candidate) {
+                    return engine_.control->RemoveBreakpoint2(candidate);
+                },
+                [this, context](HRESULT cleanup_result) {
+                    fail_active_session("failed to remove the user breakpoint " + std::string(context) + ": " +
+                                        hresult_text(cleanup_result));
+                });
         };
         result = breakpoint->SetOffsetExpressionWide(expression->c_str());
         if (FAILED(result)) {
-            cleanup();
+            rollback("after SetOffsetExpressionWide failure");
             return CommandOutcome{failure("dbgeng_error", "SetOffsetExpressionWide failed with " + hresult_text(result)),
                                   std::nullopt};
         }
         result = breakpoint->AddFlags(DEBUG_BREAKPOINT_ENABLED);
         if (FAILED(result)) {
-            cleanup();
+            rollback("after AddFlags failure");
             return CommandOutcome{failure("dbgeng_error", "AddFlags failed with " + hresult_text(result)), std::nullopt};
         }
         ULONG id = 0;
         result = breakpoint->GetId(&id);
         if (FAILED(result)) {
-            cleanup();
+            rollback("after GetId failure");
             return CommandOutcome{failure("dbgeng_error", "GetId failed with " + hresult_text(result)), std::nullopt};
         }
         BreakpointDetails details;
         std::string error;
         if (!read_breakpoint_details(breakpoint, details, error)) {
-            cleanup();
+            rollback("after breakpoint readback failure");
             return CommandOutcome{failure("dbgeng_error", std::move(error)), std::nullopt};
         }
         release_interface(breakpoint);

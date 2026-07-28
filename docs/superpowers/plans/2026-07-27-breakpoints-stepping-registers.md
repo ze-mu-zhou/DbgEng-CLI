@@ -412,7 +412,8 @@ Implement `breakpoint_add`, `breakpoint_list`, `breakpoint_enable`, `breakpoint_
 IDebugBreakpoint2* breakpoint = nullptr;
 HRESULT result = engine_.control->AddBreakpoint2(DEBUG_BREAKPOINT_CODE, DEBUG_ANY_ID, &breakpoint);
 // SetOffsetExpressionWide, AddFlags(DEBUG_BREAKPOINT_ENABLED), GetId, insert ID.
-// On every failure after AddBreakpoint2, call RemoveBreakpoint2 and Release.
+// After AddBreakpoint2 succeeds, on every later failure call RemoveBreakpoint2, immediately discard
+// the pointer, and never Release or access it again. If rollback removal fails, fail the active session.
 
 // List: iterate user_breakpoint_ids_ in set order, GetBreakpointById2,
 // read each authoritative descriptor, and return an optional vector even when empty.
@@ -420,8 +421,8 @@ HRESULT result = engine_.control->AddBreakpoint2(DEBUG_BREAKPOINT_CODE, DEBUG_AN
 // Enable/disable: reject IDs absent from user_breakpoint_ids_, GetBreakpointById2,
 // AddFlags or RemoveFlags(DEBUG_BREAKPOINT_ENABLED), read back, and Release.
 
-// Remove: reject unowned IDs, GetBreakpointById2, RemoveBreakpoint2, Release,
-// erase only after successful engine removal, and return the removed ID.
+// Remove: reject unowned IDs, GetBreakpointById2, call RemoveBreakpoint2, immediately discard the pointer,
+// never Release or access it again, erase only after successful engine removal, and return the removed ID.
 ```
 
 Use `success("breakpoint_add", snapshot_.session_id)`, `breakpoint_list`, `breakpoint_enable`, `breakpoint_disable`, and `breakpoint_remove` as action names. Clear `user_breakpoint_ids_` in `begin_session`, `reset_session`, process-exit cleanup, failure cleanup, and shutdown cleanup.
