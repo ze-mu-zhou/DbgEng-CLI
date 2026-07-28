@@ -20,6 +20,9 @@ Implemented:
 - DbgEng runtime discovery
 - Launch and invasive attach
 - Continue, asynchronous interrupt, detach, terminate, status, and close
+- User-defined software breakpoints
+- Step into, step over, and step out
+- Read-only register inspection
 - Create-process, breakpoint, exception, system-error, and process-exit events
 - Supervising frontend process with a private DbgEng worker process
 - Dedicated DbgEng worker thread and bounded command/output queues
@@ -28,8 +31,7 @@ Implemented:
 
 Not implemented yet:
 
-- User-defined breakpoints and stepping
-- Registers, memory, modules, and symbols
+- Memory, modules, and symbols
 
 ## Portability contract
 
@@ -95,7 +97,7 @@ Persistent JSONL mode:
 Example response:
 
 ```json
-{"id":"probe","ok":true,"result":{"protocol":"dbgeng-jsonl-v2","platform":"windows","architecture":"x64","capabilities":["probe","session.launch","session.attach","session.control","session.events"],"dbgeng":{"available":true,"dll_path":"C:\\DbgEng-CLI\\runtime\\x64\\dbgeng.dll","file_version":"10.0.26100.7705","error":null}}}
+{"id":"probe","ok":true,"result":{"protocol":"dbgeng-jsonl-v2","platform":"windows","architecture":"x64","capabilities":["probe","session.launch","session.attach","session.control","session.events","session.breakpoints","session.stepping","session.registers"],"dbgeng":{"available":true,"dll_path":"C:\\DbgEng-CLI\\runtime\\x64\\dbgeng.dll","file_version":"10.0.26100.7705","error":null}}}
 ```
 
 ## Protocol
@@ -114,6 +116,15 @@ Only one session can exist in a host process. `session.launch` and `session.atta
 | `session.attach` | `pid` | `empty` |
 | `session.status` | none | any |
 | `session.continue` | `session_id` | `stopped` |
+| `session.breakpoint.add` | `session_id`, `expression` | `stopped` |
+| `session.breakpoint.list` | `session_id` | `stopped` |
+| `session.breakpoint.enable` | `session_id`, `breakpoint_id` | `stopped` |
+| `session.breakpoint.disable` | `session_id`, `breakpoint_id` | `stopped` |
+| `session.breakpoint.remove` | `session_id`, `breakpoint_id` | `stopped` |
+| `session.step_into` | `session_id` | `stopped` |
+| `session.step_over` | `session_id` | `stopped` |
+| `session.step_out` | `session_id` | `stopped` |
+| `session.registers.read` | `session_id`, optional `name` | `stopped` |
 | `session.interrupt` | `session_id` | `running` |
 | `session.detach` | `session_id` | active session |
 | `session.terminate` | `session_id` | active session |
@@ -135,6 +146,32 @@ The launch response initially reports `initializing`. The first debug event then
 Event lines use `event`, `seq`, `session_id`, and `data` instead of a request `id`. Supported events are `session.stopped`, `session.exited`, `session.error`, and `session.closed`. Consumers must distinguish response lines by `id` and event lines by `event`; relative ordering between independently generated responses and events is not guaranteed.
 
 Every accepted non-empty input line produces exactly one response. Event lines are additional output. Input lines are capped at 1 MiB, and command/output queues are bounded to prevent unbounded memory growth.
+
+### Breakpoints
+
+`session.breakpoint.add` accepts a non-empty UTF-8 expression of at most 4096 bytes with no U+0000. A session can own at most 1024 user breakpoints. Breakpoint IDs are unsigned 32-bit integers and are valid only for the session that created them.
+
+Breakpoint objects contain:
+
+- `id`: the DbgEng breakpoint ID.
+- `expression`: the address, symbol, or other DbgEng offset expression.
+- `enabled`: whether the breakpoint is enabled.
+- `deferred`: whether DbgEng is waiting for the expression to resolve.
+- `offset`: the resolved address as a hexadecimal string, or `null` while deferred or unavailable.
+
+`session.breakpoint.add`, `session.breakpoint.enable`, and `session.breakpoint.disable` return a `breakpoint` object. `session.breakpoint.list` returns only the session's user-owned breakpoints in `breakpoints`; internal step-out breakpoints are never exposed. `session.breakpoint.remove` returns the removed `breakpoint_id`.
+
+### Stepping
+
+Step requests complete asynchronously. An accepted `session.step_into`, `session.step_over`, or `session.step_out` response reports the session as `running`; completion arrives later as a `session.stopped` event. Consumers must continue distinguishing response lines from event lines instead of assuming their relative order.
+
+The stop object's nullable `step_kind` is `"into"`, `"over"`, or `"out"` only when the corresponding step completes. It is `null` for ordinary stops and when another event, such as a user breakpoint, interrupts a pending step. Step-out requires a usable return address and otherwise returns `step_not_available` without changing the stopped state.
+
+### Registers
+
+`session.registers.read` returns all registers when `name` is absent or `null`, or one register for a non-empty name. An unknown name returns `register_not_found`.
+
+Each register object contains `index`, `name`, `type`, and `value`. `value` is the register's raw bit pattern as a lowercase, fixed-width hexadecimal string with a `0x` prefix: exactly two hexadecimal digits per byte described by `type`. It is not a decimal or floating-point interpretation.
 
 ## Session isolation and cleanup
 

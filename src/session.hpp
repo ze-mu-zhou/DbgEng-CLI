@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace dbgeng_cli {
 
@@ -23,6 +24,12 @@ enum class SessionKind {
     attach,
 };
 
+enum class StepKind {
+    into,
+    over,
+    out,
+};
+
 struct StopDetails {
     std::string reason;
     std::optional<std::uint32_t> process_id;
@@ -33,6 +40,7 @@ struct StopDetails {
     std::optional<std::uint64_t> exception_address;
     std::optional<bool> first_chance;
     std::optional<std::uint32_t> system_error;
+    std::optional<StepKind> step_kind;
 };
 
 struct SessionSnapshot {
@@ -44,6 +52,21 @@ struct SessionSnapshot {
     std::optional<StopDetails> last_stop;
 };
 
+struct BreakpointDetails {
+    std::uint32_t id = 0;
+    std::string expression;
+    bool enabled = false;
+    bool deferred = false;
+    std::optional<std::uint64_t> offset;
+};
+
+struct RegisterDetails {
+    std::uint32_t index = 0;
+    std::string name;
+    std::string type;
+    std::string value;
+};
+
 struct SessionReply {
     bool ok = false;
     std::string code;
@@ -51,6 +74,10 @@ struct SessionReply {
     std::string action;
     std::optional<std::string> affected_session_id;
     SessionSnapshot snapshot;
+    std::optional<BreakpointDetails> breakpoint;
+    std::optional<std::vector<BreakpointDetails>> breakpoints;
+    std::optional<std::uint32_t> breakpoint_id;
+    std::optional<std::vector<RegisterDetails>> registers;
 };
 
 struct SessionEvent {
@@ -72,6 +99,15 @@ enum class SessionCommandType {
     detach,
     terminate,
     close,
+    breakpoint_add,
+    breakpoint_list,
+    breakpoint_enable,
+    breakpoint_disable,
+    breakpoint_remove,
+    registers_read,
+    step_into,
+    step_over,
+    step_out,
 };
 
 struct SessionCommand {
@@ -80,10 +116,14 @@ struct SessionCommand {
     std::string command_line;
     std::optional<std::string> initial_directory;
     std::uint32_t process_id = 0;
+    std::string breakpoint_expression;
+    std::optional<std::uint32_t> breakpoint_id;
+    std::optional<std::string> register_name;
 };
 
 const char* session_state_name(SessionState state);
 const char* session_kind_name(SessionKind kind);
+const char* step_kind_name(StepKind kind);
 
 class DebugSession final {
 public:
