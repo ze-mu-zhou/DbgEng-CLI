@@ -1402,7 +1402,7 @@ In `src/main.cpp`, ensure:
 // every method rejects unknown parameters before submitting a command.
 ```
 
-In `src/session.cpp`, ensure every new command calls `validate_stopped_session` before accessing feature-specific state, and ensure common cleanup clears the owned breakpoint set, pending step, internal breakpoint pointer/ID, and register-free engine interfaces before a new session starts.
+In `src/session.cpp`, ensure every new command calls `validate_stopped_session` before accessing feature-specific state, and ensure common cleanup clears the owned breakpoint set, pending step, internal breakpoint ID, and register-free engine interfaces before a new session starts. Never persist a breakpoint interface pointer for step-out.
 
 - [ ] **Step 5: Advertise only completed capabilities**
 
